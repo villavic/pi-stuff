@@ -37,27 +37,12 @@ identified by its callee and arguments, not by a keyword in the string:
 
 ## Configuration
 
-`config.json`, same shape in both locations; a project config replaces
-the global one:
-
-- `~/.pi/agent/extensions/no-inline-edit/config.json`
-- `<project>/.pi/extensions/no-inline-edit/config.json`
-
-```json
-{
-  "mode": "strict",
-  "allow": ["^git commit", "^node lab/probes/"]
-}
-```
-
-| Field  | Type     | Default | Meaning                                      |
-| ------ | -------- | ------- | -------------------------------------------- |
-| mode   | string   | strict  | read+write + in-place; writes = in-place only |
-| allow  | string[] | []      | Regex sources matched against the command    |
-
-An unreadable or malformed config is reported at session start and the
-nearest valid config is used. A config change needs a Pi reload to take
-effect.
+None. What passes is decided by the parse alone. An exemption list would be
+a hole rather than a feature: a prefix pattern such as `^git commit` exempts
+the whole command line, so an inline edit appended to it, or nested in
+`$( ... )` inside it, runs unexamined. To stop blocking, remove the package
+(`pi remove <source>`) or launch Pi without
+`-e ./extensions/no-inline-edit/index.ts`.
 
 ## Dependencies
 

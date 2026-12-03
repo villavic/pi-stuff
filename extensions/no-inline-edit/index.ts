@@ -30,7 +30,7 @@
  * commands, and a false block is worse than a missed one.
  */
 
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -41,16 +41,9 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 
-const EXTENSION_ID = "no-inline-edit";
 
 type Lang = "python" | "ruby" | "node" | "lua" | "awk";
 
-interface Config {
-  /** Regex sources matched against the whole command; a hit passes. */
-  allow: string[];
-}
-
-const DEFAULT_CONFIG: Config = { allow: [] };
 
 /** Cheap gate: only commands naming a candidate program are parsed. */
 const MAYBE = /\b(python|python3|ruby|node|lua|awk|gawk|perl|sed|gsed)\b/;
@@ -962,76 +955,14 @@ function reasonFor(verdict: Verdict): string {
   return `BLOCKED: ${parts.join("; ")}.\n${FIX}`;
 }
 
-// ---------------------------------------------------------------------
-// Config
-// ---------------------------------------------------------------------
-
-function parseConfig(value: unknown): { config: Config; issue?: string } {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    return { config: DEFAULT_CONFIG, issue: "config is not a JSON object" };
-  }
-  const obj = value as Record<string, unknown>;
-  const allow = obj.allow;
-  const config: Config = {
-    allow: Array.isArray(allow)
-      ? allow.filter((a): a is string => typeof a === "string")
-      : [],
-  };
-  const issue =
-    allow !== undefined && !Array.isArray(allow)
-      ? `allow must be an array of regex sources, ignoring it`
-      : undefined;
-  return { config, issue };
-}
-
-function readConfig(cwd: string): { config: Config; issue?: string } {
-  const paths = [
-    join(getAgentDir(), "extensions", EXTENSION_ID, "config.json"),
-    join(cwd, ".pi", "extensions", EXTENSION_ID, "config.json"),
-  ];
-  let config = DEFAULT_CONFIG;
-  for (const path of paths) {
-    if (!existsSync(path)) continue;
-    try {
-      const parsed = parseConfig(JSON.parse(readFileSync(path, "utf8")));
-      config = parsed.config; // A project config replaces the global one.
-      if (parsed.issue) return { config, issue: `${path}: ${parsed.issue}` };
-    } catch (err) {
-      return {
-        config,
-        issue: `${path}: ${err instanceof Error ? err.message : String(err)}`,
-      };
-    }
-  }
-  return { config };
-}
-
-function isAllowed(command: string, patterns: string[]): boolean {
-  for (const source of patterns) {
-    try {
-      if (new RegExp(source).test(command)) return true;
-    } catch {
-      // A bad pattern cannot open a hole; skip it.
-    }
-  }
-  return false;
-}
 
 export default function noInlineEditExtension(pi: ExtensionAPI) {
-  let config = DEFAULT_CONFIG;
-
-  pi.on("session_start", async (_event, ctx) => {
-    const loaded = readConfig(ctx.cwd);
-    config = loaded.config;
-    if (loaded.issue) ctx.ui.notify(loaded.issue, "warning");
-  });
 
   pi.on("tool_call", async (event) => {
     if (!isToolCallEventType("bash", event)) return undefined;
     const command = event.input.command;
     if (typeof command !== "string" || command === "") return undefined;
     if (!MAYBE.test(command)) return undefined;
-    if (isAllowed(command, config.allow)) return undefined;
 
     const verdict = await analyzeCommand(command, process.cwd());
     if (verdict.findings.length === 0 && verdict.inPlace.length === 0) {

@@ -1,0 +1,35 @@
+{
+  "name": "@villavic/no-inline-edit",
+  "version": "1.0.3",
+  "description": "Blocks bash calls whose inline interpreter program reads a file and writes content back to the same path, plus in-place editor flags, using tree-sitter AST checks.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-coding-agent",
+    "extension",
+    "bash",
+    "tree-sitter",
+    "inline-code"
+  ],
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/villavic/pi-stuff.git",
+    "directory": "extensions/no-inline-edit"
+  },
+  "dependencies": {
+    "web-tree-sitter": "^0.26.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

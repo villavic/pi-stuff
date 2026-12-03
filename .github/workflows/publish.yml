@@ -26,11 +26,17 @@ jobs:
         id: detect
         run: |
           set -euo pipefail
-          candidates="pi-prompt-rewriter no-heredoc"
+          # Every extension directory with a package.json is a candidate.
+          candidates="$(ls extensions/*/package.json 2>/dev/null | sed -e 's|^extensions/||' -e 's|/package\.json$||' | tr '\n' ' ')"
           selected=()
 
           if [ -n "${{ github.event.inputs.extension }}" ]; then
-            selected+=("${{ github.event.inputs.extension }}")
+            requested="${{ github.event.inputs.extension }}"
+            if [ ! -f "extensions/$requested/package.json" ]; then
+              echo "::error::extensions/$requested has no package.json to publish"
+              exit 1
+            fi
+            selected+=("$requested")
           else
             tag="${GITHUB_REF_NAME}"
             version="${tag#v}"

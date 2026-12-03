@@ -5,10 +5,22 @@ on:
     branches: [main]
     paths:
       - "**/package-lock.json"
+      - "**/package.json"
+      - "extensions/**"
+      - "tests/**"
+      - "lab/probes/**"
+      - "tsconfig.json"
+      - ".github/workflows/ci.yml"
   pull_request:
     branches: [main]
     paths:
       - "**/package-lock.json"
+      - "**/package.json"
+      - "extensions/**"
+      - "tests/**"
+      - "lab/probes/**"
+      - "tsconfig.json"
+      - ".github/workflows/ci.yml"
   workflow_dispatch:
 
 jobs:
@@ -52,5 +64,12 @@ jobs:
           for t in tests/test-*.mjs; do
             echo "::group::$t"
             node "$t"
+            echo "::endgroup::"
+          done
+      - name: Run extension probes
+        run: |
+          for p in lab/probes/*.mjs; do
+            echo "::group::$p"
+            node "$p"
             echo "::endgroup::"
           done

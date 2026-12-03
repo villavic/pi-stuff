@@ -1,0 +1,228 @@
+{
+  "name": "inline-edit gate corpus",
+  "note": "Deterministic shapes for extensions/no-inline-edit. want=block means the gate rejects the bash call. The rule is: the inline program reads or seeks a path, then writes content to that same path. Pure inline writes, pure reads, script files, and shell heredocs are allowed here; heredocs are rejected by @villavic/no-heredoc.",
+  "cases": [
+    {
+      "id": "py-read-then-write",
+      "family": "python-read-modify-write",
+      "want": "block",
+      "command": "python -c \"fh = open('src/app.py', 'r'); text = fh.read(); fh.seek(0); fh.write(text.replace('a', 'b'))\""
+    },
+    {
+      "id": "py-with-handle",
+      "family": "python-read-modify-write",
+      "want": "block",
+      "command": "python -c 'with open(\"b.txt\") as g:\n    data = g.read()\n    g.seek(0)\n    g.write(data.upper())'"
+    },
+    {
+      "id": "py-pathlib",
+      "family": "python-read-modify-write",
+      "want": "block",
+      "command": "python -c 'from pathlib import Path\np = Path(\"a.txt\")\np.write_text(p.read_text().strip())'"
+    },
+    {
+      "id": "py-open-rw-mode",
+      "family": "python-read-modify-write",
+      "want": "block",
+      "command": "python -c \"f = open('a.txt', 'r+'); f.write(f.read().lower())\""
+    },
+    {
+      "id": "node-read-then-write",
+      "family": "node-read-modify-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); const t=fs.readFileSync('a.txt','utf8'); fs.writeFileSync('a.txt', t.replace('x','y'))\""
+    },
+    {
+      "id": "node-fd-then-write",
+      "family": "node-read-modify-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); const fd=fs.openSync('a.txt','r'); const b=Buffer.alloc(10); fs.readSync(fd,b,0,10,0); fs.writeFileSync('a.txt', b)\""
+    },
+    {
+      "id": "ruby-handle",
+      "family": "ruby-read-modify-write",
+      "want": "block",
+      "command": "ruby -e 'f = File.open(\"a.txt\", \"r\"); t = f.read; f.seek(0); f.write(t.upcase)'"
+    },
+    {
+      "id": "ruby-static-module",
+      "family": "ruby-read-modify-write",
+      "want": "block",
+      "command": "ruby -e 'File.write(\"a.txt\", File.read(\"a.txt\").upcase)'"
+    },
+    {
+      "id": "lua-handle",
+      "family": "lua-read-modify-write",
+      "want": "block",
+      "command": "lua -e 'local f = io.open(\"a.txt\", \"r\") local t = f:read(\"*a\") f:seek(\"set\", 0) f:write(t)'"
+    },
+    {
+      "id": "awk-getline-then-print",
+      "family": "awk-read-modify-write",
+      "want": "block",
+      "command": "awk 'BEGIN { while ((getline line < \"a.txt\") > 0) print line > \"a.txt\" }'"
+    },
+    {
+      "id": "gawk-source-flag",
+      "family": "awk-read-modify-write",
+      "want": "block",
+      "command": "gawk --source 'BEGIN { getline x < \"in.txt\"; print x > \"in.txt\" }'"
+    },
+    {
+      "id": "nested-bash-c",
+      "family": "nesting",
+      "want": "block",
+      "command": "bash -c \"python -c 'fh=open(\\\"a.txt\\\"); t=fh.read(); fh.seek(0); fh.write(t)'\""
+    },
+    {
+      "id": "wrapper-env",
+      "family": "wrappers",
+      "want": "block",
+      "command": "env PYTHONPATH=lib python -c \"f=open('a.txt'); print(f.read()); f.seek(0); f.write('x')\""
+    },
+    {
+      "id": "wrapper-timeout",
+      "family": "wrappers",
+      "want": "block",
+      "command": "timeout 120 ruby -e 'File.write(\"a.txt\", File.read(\"a.txt\"))'"
+    },
+    {
+      "id": "substitution",
+      "family": "nesting",
+      "want": "block",
+      "command": "echo $(python -c \"f=open('a.txt'); t=f.read(); f.seek(0); f.write(t)\")"
+    },
+    {
+      "id": "pipeline",
+      "family": "nesting",
+      "want": "block",
+      "command": "python -c \"f=open('a.txt'); t=f.read(); f.seek(0); f.write(t)\" && wc -l a.txt"
+    },
+    {
+      "id": "sed-in-place",
+      "family": "in-place-editor",
+      "want": "block",
+      "command": "sed -i 's/a/b/' f.txt"
+    },
+    {
+      "id": "sed-in-place-attached-backup",
+      "family": "in-place-editor",
+      "want": "block",
+      "command": "sed -i.bak 's/a/b/' f.txt"
+    },
+    {
+      "id": "gsed-in-place",
+      "family": "in-place-editor",
+      "want": "block",
+      "command": "gsed -i 's/a/b/' f.txt"
+    },
+    {
+      "id": "perl-in-place",
+      "family": "in-place-editor",
+      "want": "block",
+      "command": "perl -i -pe 's/a/b/' f.txt"
+    },
+    {
+      "id": "py-write-only-inline-content",
+      "family": "allowed-pure-write",
+      "want": "allow",
+      "command": "python -c \"open('a.txt','w').write('hello')\""
+    },
+    {
+      "id": "node-write-only",
+      "family": "allowed-pure-write",
+      "want": "allow",
+      "command": "node -e \"require('fs').writeFileSync('a.txt', 'x')\""
+    },
+    {
+      "id": "gawk-write-only",
+      "family": "allowed-pure-write",
+      "want": "allow",
+      "command": "gawk 'BEGIN { print \"x\" > \"out.txt\" }'"
+    },
+    {
+      "id": "py-read-only",
+      "family": "allowed-pure-read",
+      "want": "allow",
+      "command": "python3 -c 'import json; print(json.load(open(\"x.json\")))'"
+    },
+    {
+      "id": "ruby-read-only",
+      "family": "allowed-pure-read",
+      "want": "allow",
+      "command": "ruby -e 'puts File.read(\"a.txt\")'"
+    },
+    {
+      "id": "awk-getline-only",
+      "family": "allowed-pure-read",
+      "want": "allow",
+      "command": "gawk 'BEGIN { while (getline line < \"a.txt\") print line }'"
+    },
+    {
+      "id": "py-print-only",
+      "family": "allowed-benign",
+      "want": "allow",
+      "command": "python -c \"print(1+1)\""
+    },
+    {
+      "id": "node-print-version",
+      "family": "allowed-benign",
+      "want": "allow",
+      "command": "node -p \"process.version\""
+    },
+    {
+      "id": "perl-say",
+      "family": "allowed-benign",
+      "want": "allow",
+      "command": "perl -E 'say \"hi\"'"
+    },
+    {
+      "id": "py-script-file",
+      "family": "allowed-script-file",
+      "want": "allow",
+      "command": "python lab/tmp/check.py"
+    },
+    {
+      "id": "awk-script-file",
+      "family": "allowed-script-file",
+      "want": "allow",
+      "command": "awk -f lab/probes/sum.awk data.txt"
+    },
+    {
+      "id": "sed-no-in-place",
+      "family": "allowed-out-of-scope",
+      "want": "allow",
+      "command": "sed 's/a/b/' f.txt"
+    },
+    {
+      "id": "grep-for-python-c",
+      "family": "allowed-out-of-scope",
+      "want": "allow",
+      "command": "rg -n \"python -c\" README.md"
+    },
+    {
+      "id": "echo-text",
+      "family": "allowed-out-of-scope",
+      "want": "allow",
+      "command": "echo \"open('a.txt','w').write('x')\""
+    },
+    {
+      "id": "heredoc-python",
+      "family": "allowed-out-of-scope",
+      "want": "allow",
+      "command": "python - <<PY\nprint('no heredoc rule here')\nPY"
+    },
+    {
+      "id": "git-commit",
+      "family": "allowed-out-of-scope",
+      "want": "allow",
+      "command": "git commit -m \"note\""
+    },
+    {
+      "id": "make-test",
+      "family": "allowed-out-of-scope",
+      "want": "allow",
+      "command": "make lab-probe ARGS=\"p98\""
+    }
+  ]
+}

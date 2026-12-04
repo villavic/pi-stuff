@@ -8,32 +8,47 @@ is recorded, so the change is invisible to the harness diff and to checkpoints.
 
 ## What it rejects
 
-A bash call is blocked when a read (or seek) of a path and a write of
-content to the same path are both detected inside inline program text,
-or when an in-place editor flag is present.
+A bash call is blocked when an inline interpreter program bypasses the harness
+file tools in any of three ways:
 
-Inline program flags: `python -c`, `ruby -e`, `node -e`/`-p`,
-`perl -e`/`-E`, `lua -e`, `awk`/`gawk` program operand or `-e`, and the
+1. **Read-modify-write**: reads or seeks a path and writes content to the same
+   path (regardless of statement order), or reads a path that the shell
+   truncates with `>` / `>|`.
+2. **Inline-content write**: writes inline literal content (including
+   variables holding hardcoded text/scripts, literal expressions, or raw
+   unparsed `stdin` passthrough) directly to a file via a single-call or
+   handle write API (`fs.writeFileSync`, `File.write`, `Path.write_text`,
+   `f.write`, `f.puts`, `f << ...`, `f:write`, etc.).
+3. **Open-for-write + write**: opens a path in a write-permitting mode
+   (`w`, `a`, `x`, `r+`, `w+`, `a+`, `O_WRONLY`/`O_RDWR`/`O_CREAT`,
+   `createWriteStream`, `io.output`) and writes to it — unless the program is
+   extracting non-literal data from a different source file.
+
+Inline program flags: `python -c`, `ruby -e`/`--eval`, `node -e`/`-p`,
+`lua -e`, `awk`/`gawk`/`mawk` positional program or `-e`/`--source`, and the
 same shapes nested in `bash -c`, pipelines, `$( ... )`, and behind
-wrappers (`env`, `nohup`, `timeout`, `nice`, `xargs`).
-
-In-place editor flags: `sed -i`, `gsed -i`, `perl -i`.
+wrappers (`env`, `nohup`, `timeout`, `nice`, `stdbuf`, `time`, `xargs`).
 
 Detection is structural. `web-tree-sitter` parses the command line and
 the language grammar parses the extracted program text, so a call is
-identified by its callee and arguments, not by a keyword in the string:
-`print("open is a word")` passes, `open(p, "w").write(s)` does not.
+identified by its callee, open mode, and payload AST, not by a keyword in the
+string: `print("open is a word")` passes, `open(p, "w").write(s)` does not.
+Blocked responses steer the caller toward the harness file tools (`read`,
+`replace`, `replace_match`, `insert`, `write`), or writing a multi-step script
+to disk and executing that file.
 
 ## What it does not reject
 
-- Pure writes of inline content (`fs.writeFileSync(p, text)` with no
-  prior read). The rule is read-then-write to the same path.
-- Pure reads.
+- **Data extraction**: parsing another data source (e.g. reading `raw.json` or
+  querying a database) and writing computed output to a different target path.
+- Pure reads and lone opens with no write (`f = open("new.txt", "w"); f.close()`).
 - Script files: `python x.py`, `awk -f prog.awk data`.
-- `sed`, `perl`, `ex` invocations without an in-place flag.
+- Bash and awk redirection alone (`echo x > a.txt`, `gawk 'BEGIN { print "x" > "out.txt" }'`).
+- In-place editors (`sed -i`, `gsed -i`, `perl -i`): delegated to
+  `pi-permission-system`.
 - Shell heredocs (`<<`): `@villavic/no-heredoc` rejects those.
-- `awk -i inplace`, which has no in-place flag in the bash grammar.
-- Anything the parse cannot resolve to a read plus a write on one path.
+- Anything whose grammar is missing or whose parse fails (logged when `DEBUG`
+  is enabled).
 
 ## Configuration
 
@@ -58,7 +73,7 @@ vendored file, then this package, then `~/.pi/agent/npm`, so a plain
 
 ```bash
 npm run typecheck
-node lab/probes/p98-inline-gate.mjs   # 47 shapes, PASS/FAIL, exit 1 on FAIL
+node lab/probes/p98-inline-gate.mjs   # 97 shapes, PASS/FAIL, exit 1 on FAIL
 ```
 
 The probe loads the extension through `jiti`, evaluates every shape in
@@ -91,7 +106,7 @@ would write the log for every user.
 | `unanalyzed` | languages whose grammar did not load |
 | `steps` | per command: name, program after wrappers, `>` targets |
 | `steps[].bodies` | inline program: language, clipped source, `parsed`, bindings |
-| `steps[].bodies[].ops` | each read, seek or write found, and how it happened |
+| `steps[].bodies[].ops` | each read, seek, open-write (`mode`) or write (`inlinePayload`) found, and how it happened |
 | `run` | pid plus start time, separating processes sharing a day |
 
 `stage: "no-candidate"` means the cheap name test rejected the call before

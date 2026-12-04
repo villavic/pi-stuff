@@ -1,6 +1,6 @@
 {
   "name": "inline-edit gate corpus",
-  "note": "Deterministic shapes for extensions/no-inline-edit. want=block means the gate rejects the bash call. The rule is: the inline program reads or seeks a path, then writes content to that same path. Pure inline writes, pure reads, script files, and shell heredocs are allowed here; heredocs are rejected by @villavic/no-heredoc.",
+  "note": "Deterministic shapes for extensions/no-inline-edit. want=block means the gate rejects the bash call. The gate blocks inline programs that: (1) read/seek and write the same path, (2) write inline literal content or raw stdin passthrough directly to a file, or (3) open a file for writing and write to it (unless extracting non-literal data from a different source file). Pure reads, lone opens with no write, script files, bash/awk redirects, data extraction to a different target, and shell heredocs (handled by @villavic/no-heredoc) are allowed.",
   "cases": [
     {
       "id": "py-read-then-write",
@@ -124,20 +124,20 @@
     },
     {
       "id": "py-write-only-inline-content",
-      "family": "allowed-pure-write",
-      "want": "allow",
+      "family": "open-for-write",
+      "want": "block",
       "command": "python -c \"open('a.txt','w').write('hello')\""
     },
     {
       "id": "py-open-w-multiline-session",
-      "family": "allowed-pure-write",
-      "want": "allow",
+      "family": "open-for-write",
+      "want": "block",
       "command": "python3 -c 'f = open(\"a.txt\", \"w\")\nmsg = \"Hello World\"\nf.write(msg)\nf.close()\nprint(\"Ok\")'"
     },
     {
       "id": "node-write-only",
-      "family": "allowed-pure-write",
-      "want": "allow",
+      "family": "inline-content-write",
+      "want": "block",
       "command": "node -e \"require('fs').writeFileSync('a.txt', 'x')\""
     },
     {
@@ -283,6 +283,306 @@
       "family": "allowed-benign",
       "want": "allow",
       "command": "nodejs -p \"process.version\""
+    },
+    {
+      "id": "py-open-w-handle",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c '\nf = open(\"a.txt\", \"w\")\nmsg = \"Hello World\"\nf.write(msg)\nf.close()\n'"
+    },
+    {
+      "id": "py-open-w-chained",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"open('a.txt','w').write('x')\""
+    },
+    {
+      "id": "py-open-a-handle",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"f = open('a.txt', 'a'); f.write('x')\""
+    },
+    {
+      "id": "py-open-rplus-handle",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"f = open('a.txt', 'r+'); f.write('x')\""
+    },
+    {
+      "id": "py-open-x-handle",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"f = open('a.txt', 'x'); f.writelines(['a\\n', 'b\\n'])\""
+    },
+    {
+      "id": "py-open-kwarg-mode",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"f = open('a.txt', mode='w'); f.write('x')\""
+    },
+    {
+      "id": "py-io-open-w",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"import io; f = io.open('a.txt', 'w'); f.write('x')\""
+    },
+    {
+      "id": "py-with-open-w",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"with open('a.txt','w') as f: f.write('x')\""
+    },
+    {
+      "id": "py-pathlib-open-w",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"from pathlib import Path; f = Path('a.txt').open('w'); f.write('x')\""
+    },
+    {
+      "id": "py-pathlib-var-open-w",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"from pathlib import Path; p = Path('a.txt'); f = p.open('w'); f.write('x')\""
+    },
+    {
+      "id": "py-open-w-truncate",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"f = open('a.txt', 'r+'); f.truncate(0)\""
+    },
+    {
+      "id": "py-open-w-print-file",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"f = open('a.txt', 'w'); print('hello', file=f)\""
+    },
+    {
+      "id": "py-open-w-json-dump-literal",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"import json; f = open('a.json', 'w'); json.dump({'a': 1}, f)\""
+    },
+    {
+      "id": "py-os-open-write",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"import os; fd = os.open('a.txt', os.O_WRONLY | os.O_CREAT); os.write(fd, b'hi')\""
+    },
+    {
+      "id": "py-open-w-only",
+      "family": "open-for-write",
+      "want": "allow",
+      "command": "python3 -c \"f = open('new.txt','w'); f.close()\""
+    },
+    {
+      "id": "py-open-a-only",
+      "family": "open-for-write",
+      "want": "allow",
+      "command": "python3 -c \"f = open('new.txt','a'); f.close()\""
+    },
+    {
+      "id": "py-open-w-content-pipe",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "echo \"content\" | python3 -c \"import sys; open('out.py','w').write(sys.stdin.read())\""
+    },
+    {
+      "id": "rb-open-w-block",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "ruby -e \"File.open('a.txt','w') { |f| f.write('x') }\""
+    },
+    {
+      "id": "rb-open-w-do-block-puts",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "ruby -e \"File.open('a.txt','w') do |f| f.puts('x') end\""
+    },
+    {
+      "id": "rb-open-w-handle",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "ruby -e \"f = File.open('a.txt','w'); f.write('x')\""
+    },
+    {
+      "id": "rb-open-w-puts",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "ruby -e \"f = File.open('a.txt','w'); f.puts 'hello'\""
+    },
+    {
+      "id": "rb-open-w-append-handle",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "ruby -e \"f = File.open('a.txt','a'); f << 'x'\""
+    },
+    {
+      "id": "rb-file-new-syswrite",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "ruby -e \"f = File.new('a.txt','w'); f.syswrite('x')\""
+    },
+    {
+      "id": "rb-io-sysopen-print",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "ruby -e \"f = IO.open(IO.sysopen('a.txt','w')); f.print('x')\""
+    },
+    {
+      "id": "rb-open-r-encoding-read-only",
+      "family": "open-for-write",
+      "want": "allow",
+      "command": "ruby -e \"f = File.open('a.txt','r:ascii'); puts f.read\""
+    },
+    {
+      "id": "node-open-sync-then-write",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); const fd=fs.openSync('a.txt','w'); fs.writeSync(fd,'x')\""
+    },
+    {
+      "id": "node-open-cb-then-write",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); fs.open('a.txt','w',(e,fd)=>fs.writeSync(fd,'x'))\""
+    },
+    {
+      "id": "node-promises-open-write",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); fs.promises.open('a.txt','w').then(h=>h.writeFile('x'))\""
+    },
+    {
+      "id": "node-await-promises-open-write",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); (async()=>{const h=await fs.promises.open('a.txt','w'); await h.writeFile('x');})()\""
+    },
+    {
+      "id": "node-create-write-stream",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); const ws=fs.createWriteStream('a.txt'); ws.write('x'); ws.end()\""
+    },
+    {
+      "id": "lua-open-w-handle",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "lua -e \"local f = io.open('a.txt','w') f:write('x')\""
+    },
+    {
+      "id": "lua-open-w-chained",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "lua -e \"io.open('a.txt','w'):write('x')\""
+    },
+    {
+      "id": "lua-io-output-write",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "lua -e \"io.output('a.txt'); io.write('x')\""
+    },
+    {
+      "id": "awk-redirect-only",
+      "family": "open-for-write",
+      "want": "allow",
+      "command": "awk 'BEGIN { print \"x\" > \"a.txt\" }'"
+    },
+    {
+      "id": "bash-redirect-only",
+      "family": "open-for-write",
+      "want": "allow",
+      "command": "echo x > a.txt"
+    },
+    {
+      "id": "py-pathlib-write-text-literal",
+      "family": "inline-content-write",
+      "want": "block",
+      "command": "python3 -c \"from pathlib import Path; Path('a.txt').write_text('hello\\nworld')\""
+    },
+    {
+      "id": "py-pathlib-write-text-var-script",
+      "family": "inline-content-write",
+      "want": "block",
+      "command": "python3 -c 'from pathlib import Path\ncode = \"def hi():\\n    return 1\\n\"\nPath(\"tool.py\").write_text(code)'"
+    },
+    {
+      "id": "py-pathlib-write-text-stdin-pipe",
+      "family": "inline-content-write",
+      "want": "block",
+      "command": "echo \"content\" | python3 -c \"import sys; from pathlib import Path; Path('out.py').write_text(sys.stdin.read())\""
+    },
+    {
+      "id": "rb-file-write-literal",
+      "family": "inline-content-write",
+      "want": "block",
+      "command": "ruby -e \"File.write('a.txt', 'hello')\""
+    },
+    {
+      "id": "node-write-file-sync-var-script",
+      "family": "inline-content-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); const code='#!/usr/bin/env node\\nconsole.log(1)\\n'; fs.writeFileSync('run.js', code)\""
+    },
+    {
+      "id": "node-destructured-write-file-sync",
+      "family": "inline-content-write",
+      "want": "block",
+      "command": "node -e \"const { writeFileSync } = require('fs'); writeFileSync('a.txt', 'hello')\""
+    },
+    {
+      "id": "py-read-other-but-write-literal-script",
+      "family": "inline-content-write",
+      "want": "block",
+      "command": "python3 -c \"import json; from pathlib import Path; d = json.load(open('in.json')); Path('out.py').write_text('print(1)\\n')\""
+    },
+    {
+      "id": "py-extract-json-pathlib",
+      "family": "data-extraction",
+      "want": "allow",
+      "command": "python3 -c \"import json; from pathlib import Path; d = json.loads(Path('raw.json').read_text()); Path('out.json').write_text(json.dumps(d['items']))\""
+    },
+    {
+      "id": "py-extract-json-open-handle",
+      "family": "data-extraction",
+      "want": "allow",
+      "command": "python3 -c \"import json; d = json.load(open('raw.json')); f = open('out.json','w'); f.write(json.dumps(d['items']))\""
+    },
+    {
+      "id": "py-extract-json-dump-handle",
+      "family": "data-extraction",
+      "want": "allow",
+      "command": "python3 -c \"import json; d = json.load(open('raw.json')); f = open('out.json','w'); json.dump(d['items'], f)\""
+    },
+    {
+      "id": "py-extract-sqlite-pathlib",
+      "family": "data-extraction",
+      "want": "allow",
+      "command": "python3 -c \"import sqlite3; from pathlib import Path; rows = sqlite3.connect('app.db').execute('select 1').fetchall(); Path('out.txt').write_text(str(rows))\""
+    },
+    {
+      "id": "py-sqlite-open-handle-steers-to-script",
+      "family": "open-for-write",
+      "want": "block",
+      "command": "python3 -c \"import sqlite3; rows = sqlite3.connect('app.db').execute('select 1').fetchall(); f = open('out.txt','w'); f.write(str(rows))\""
+    },
+    {
+      "id": "node-extract-json-to-file",
+      "family": "data-extraction",
+      "want": "allow",
+      "command": "node -e \"const fs=require('fs'); const d=JSON.parse(fs.readFileSync('raw.json','utf8')); fs.writeFileSync('out.json', JSON.stringify(d.items))\""
+    },
+    {
+      "id": "rb-extract-json-to-file",
+      "family": "data-extraction",
+      "want": "allow",
+      "command": "ruby -e \"require 'json'; d=JSON.parse(File.read('raw.json')); File.write('out.txt', d['name'])\""
+    },
+    {
+      "id": "lua-extract-to-file",
+      "family": "data-extraction",
+      "want": "allow",
+      "command": "lua -e \"local i=io.open('in.txt','r'); local o=io.open('out.txt','w'); o:write(i:read('*a'):upper())\""
     }
   ]
 }

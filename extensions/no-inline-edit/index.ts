@@ -1,16 +1,18 @@
 /**
- * no-inline-edit — block a bash call whose inline interpreter program
- * reads a file and writes content back to that same path.
+ * no-inline-edit — block bash calls whose inline interpreter program bypasses
+ * the harness file tools by editing a file in place, opening a file for writing
+ * and writing to it, or writing inline content directly to disk.
  *
- * The failure this prevents: a one-liner that reads a file, transforms
- * the text in memory, and writes it out. The payload is the file's own
- * content, no harness edit tool is ever called, so the change is
- * invisible to the edit record, and a bug in the transform destroys the
- * file with no checkpoint to come back to.
+ * The failure this prevents: a one-liner that modifies a file in memory and
+ * writes it back, or stuffs file contents into an inline script instead of
+ * calling the harness `read`/`replace`/`replace_match`/`insert`/`write` tools.
+ * Such edits are invisible to the edit record, leave no checkpoint, and the
+ * script itself is lost to the chat transcript instead of living on disk.
  *
- * The rule is deliberately narrower than "no inline code". A one-liner
- * that prints, computes, or writes a value it already has is not this
- * failure, so it is allowed.
+ * The rule is deliberately narrower than "no inline code". Pure reads, script
+ * files (`python check.py`), bash/awk redirects, lone opens with no write, and
+ * data-extraction one-liners that parse another data source and write computed
+ * output to a different path are allowed.
  *
  * Scope, measured from the tree-sitter grammars this extension loads:
  * Python (`python`, `python3`, `python3.11` …), Ruby (`ruby`, `ruby3.2`),
@@ -112,7 +114,7 @@ type Lang = "python" | "ruby" | "node" | "lua" | "awk";
 
 /** Cheap gate: only commands naming a candidate program are parsed. */
 const MAYBE =
-  /\b(python\d*(?:\.\d+)?|nodejs|iojs|ruby\d*(?:\.\d+)?|lua\d*(?:\.\d+)?|awk|gawk|mawk)\b/;
+  /\b(python\d*(?:\.\d+)?|node|nodejs|iojs|ruby\d*(?:\.\d+)?|lua\d*(?:\.\d+)?|awk|gawk|mawk)\b/;
 
 /** Command name -> language: version suffixes and aliases share a family. */
 function langOf(name: string): Lang | undefined {
@@ -385,7 +387,7 @@ function inlineBodies(
 // Language level: collect the file operations of a program
 // ---------------------------------------------------------------------
 
-type OpKind = "read" | "seek" | "write";
+type OpKind = "read" | "seek" | "write" | "open-write";
 
 interface Op {
   kind: OpKind;
@@ -393,6 +395,10 @@ interface Op {
   path: string;
   /** How the operation happened, for the reason text. */
   via: string;
+  /** Open mode/flags when this op is an open call. */
+  mode?: string;
+  /** True when a write's payload is inline literal content or raw stdin. */
+  inlinePayload?: boolean;
   at: number;
   end: number;
 }
@@ -400,8 +406,12 @@ interface Op {
 interface CallInfo {
   /** Receiver text, e.g. `fh`, `File`, `fs`, `io`. */
   receiver: string;
+  /** Receiver AST node when present (supports chained calls & holders). */
+  receiverNode?: Node;
   /** Method or function name, e.g. `open`, `read`, `writeFileSync`. */
   name: string;
+  /** Separator between receiver and name (`:` for Lua methods, `.` otherwise). */
+  sep?: string;
   args: Node[];
 }
 
@@ -416,6 +426,7 @@ const CALLEE_TYPES = new Set([
 
 /** Call node types: `call` (python/ruby), `call_expression` (js), lua. */
 const CALL_TYPES = new Set(["call", "call_expression", "function_call"]);
+
 function calleeParts(node: Node, lang: Lang): CallInfo | undefined {
   const argsNode =
     node.childForFieldName("arguments") ??
@@ -423,15 +434,20 @@ function calleeParts(node: Node, lang: Lang): CallInfo | undefined {
   // Argument commas and parentheses are anonymous; named children only.
   const args = argsNode ? argsNode.namedChildren : [];
 
+  if (lang === "ruby") {
+    const method = node.childForFieldName("method");
+    const receiver = node.childForFieldName("receiver") ?? undefined;
+    if (!method) return undefined;
+    return {
+      receiver: receiver?.text ?? "",
+      receiverNode: receiver,
+      name: method.text,
+      args,
+    };
+  }
   const fn =
     node.childForFieldName("function") ??
     node.children.find((c) => CALLEE_TYPES.has(c.type));
-  if (lang === "ruby") {
-    const method = node.childForFieldName("method");
-    const receiver = node.childForFieldName("receiver");
-    if (!method) return undefined;
-    return { receiver: receiver?.text ?? "", name: method.text, args };
-  }
   if (!fn) return undefined;
   if (fn.type === "attribute" || fn.type === "member_expression") {
     const object =
@@ -443,29 +459,54 @@ function calleeParts(node: Node, lang: Lang): CallInfo | undefined {
       fn.childForFieldName("property") ??
       fn.childForFieldName("field");
     if (!property) return undefined;
-    return { receiver: object?.text ?? "", name: property.text, args };
+    return {
+      receiver: object?.text ?? "",
+      receiverNode: object,
+      name: property.text,
+      args,
+    };
   }
   if (fn.type === "dot_index_expression") {
+    const table = fn.childForFieldName("table") ?? undefined;
+    const field = fn.childForFieldName("field") ?? undefined;
+    if (table && field) {
+      return {
+        receiver: table.text,
+        receiverNode: table,
+        name: field.text,
+        sep: ".",
+        args,
+      };
+    }
     const parts = fn.children
       .filter((c) => c.type === "identifier")
       .map((c) => c.text);
     const name = parts[parts.length - 1];
     if (parts.length < 2 || name === undefined) return undefined;
-    return { receiver: parts.slice(0, -1).join("."), name, args };
+    return { receiver: parts.slice(0, -1).join("."), name, sep: ".", args };
   }
   if (fn.type === "method_index_expression") {
+    const table = fn.childForFieldName("table") ?? undefined;
+    const method = fn.childForFieldName("method") ?? undefined;
+    if (table && method) {
+      return {
+        receiver: table.text,
+        receiverNode: table,
+        name: method.text,
+        sep: ":",
+        args,
+      };
+    }
     const parts = fn.children
       .filter((c) => c.type === "identifier")
       .map((c) => c.text);
     const name = parts[parts.length - 1];
     if (parts.length < 2 || name === undefined) return undefined;
-    return { receiver: parts.slice(0, -1).join("."), name, args };
+    return { receiver: parts.slice(0, -1).join("."), name, sep: ":", args };
   }
   if (fn.type === "identifier") return { receiver: "", name: fn.text, args };
   return undefined;
 }
-
-const STRING_TYPES = new Set(["string", "raw_string", "template_string"]);
 
 /** Literal text of an argument node, or undefined if not a plain literal. */
 function literalOf(node: Node | undefined): string | undefined {
@@ -473,7 +514,10 @@ function literalOf(node: Node | undefined): string | undefined {
   if (node.type === "string" || node.type === "template_string") {
     if (
       node.children.some(
-        (c) => c.type === "escape_sequence" || c.type === "interpolation",
+        (c) =>
+          c.type === "escape_sequence" ||
+          c.type === "interpolation" ||
+          c.type === "template_substitution",
       )
     ) {
       return undefined;
@@ -504,6 +548,36 @@ function literalOf(node: Node | undefined): string | undefined {
 /** Variable name bound to an opened path, e.g. `fh` -> `src/app.py`. */
 type Vars = Map<string, string>;
 
+interface ProgramEnv {
+  /** Variables bound to inline literal payloads (reassigned away -> removed). */
+  literalVars: Set<string>;
+  /** Variables bound directly to raw stdin reads (e.g. `sys.stdin.read()`). */
+  stdinVars: Set<string>;
+  /** Node module aliases bound to `fs` or `fs/promises`. */
+  fsAliases: Set<string>;
+  /** Node destructured/imported fs functions (`localName -> fsMethodName`). */
+  fsFuncs: Map<string, string>;
+  /** Lua default output/input path from `io.output(p)` / `io.input(p)`. */
+  luaOutput?: string;
+  luaInput?: string;
+}
+
+const ENVS = new WeakMap<Vars, ProgramEnv>();
+
+function envOf(vars: Vars): ProgramEnv {
+  let env = ENVS.get(vars);
+  if (!env) {
+    env = {
+      literalVars: new Set(),
+      stdinVars: new Set(),
+      fsAliases: new Set(),
+      fsFuncs: new Map(),
+    };
+    ENVS.set(vars, env);
+  }
+  return env;
+}
+
 /** Path an expression refers to: a literal, or a bound variable. */
 function pathOf(node: Node | undefined, vars: Vars): string | undefined {
   if (!node) return undefined;
@@ -513,14 +587,48 @@ function pathOf(node: Node | undefined, vars: Vars): string | undefined {
   return undefined;
 }
 
-/** Kinds implied by an open mode string or flag integer. */
-function modeKinds(mode: string | undefined): OpKind[] {
-  if (mode === undefined) return ["read"];
-  const kinds: OpKind[] = [];
-  if (/[ra+]/.test(mode)) kinds.push("read");
-  if (/[wa+x]/.test(mode) || mode === "a" || mode === "w") kinds.push("write");
-  if (mode.includes("+")) return ["read", "write"];
-  return kinds;
+/** Open op kind implied by an explicit mode string. */
+function openModeKind(mode: string | undefined, lang: Lang): OpKind {
+  if (mode === undefined) return "read";
+  // Ruby mode strings can carry `:encoding` (e.g. `r:ascii`, `r:windows-1252`).
+  const base = lang === "ruby" ? (mode.split(":")[0] ?? mode) : mode;
+  if (/[wax+]/.test(base)) return "open-write";
+  return "read";
+}
+
+const WRITE_FLAG_RE = /\b(?:O_)?(WRONLY|RDWR|CREAT|APPEND|TRUNC)\b/;
+
+/** Recognize integer/constant write flags such as `os.O_WRONLY | os.O_CREAT`. */
+function writeFlagMode(node: Node | undefined): string | undefined {
+  if (!node) return undefined;
+  if (
+    node.type === "arrow_function" ||
+    node.type === "function_expression" ||
+    node.type === "function" ||
+    node.type === "string" ||
+    node.type === "raw_string" ||
+    node.type === "template_string"
+  ) {
+    return undefined;
+  }
+  return WRITE_FLAG_RE.test(node.text) ? node.text : undefined;
+}
+
+/** Python keyword argument value for `key=...`, if present. */
+function pythonKeywordArg(args: Node[], key: string): Node | undefined {
+  for (const arg of args) {
+    if (arg.type !== "keyword_argument") continue;
+    if (arg.childForFieldName("name")?.text === key) {
+      return arg.childForFieldName("value") ?? undefined;
+    }
+  }
+  return undefined;
+}
+
+/** Positional arguments only (strips Python `keyword_argument` nodes). */
+function positionalArgs(args: Node[], lang: Lang): Node[] {
+  if (lang !== "python") return args;
+  return args.filter((a) => a.type !== "keyword_argument");
 }
 
 /** Method / function names that read, seek or write through a handle. */
@@ -542,24 +650,40 @@ const METHODS: Record<Lang, Record<string, OpKind>> = {
     read: "read",
     readline: "read",
     readlines: "read",
+    gets: "read",
+    sysread: "read",
+    readpartial: "read",
+    read_nonblock: "read",
+    pread: "read",
+    each_line: "read",
     seek: "seek",
     write: "write",
     syswrite: "write",
+    write_nonblock: "write",
+    pwrite: "write",
     "<<": "write",
     print: "write",
+    puts: "write",
+    printf: "write",
+    putc: "write",
+    truncate: "write",
   },
   node: {
     readFile: "read",
     readFileSync: "read",
     readSync: "read",
-    write: "read", // fs.write(buffer) reads from memory, not the file
+    read: "read",
+    readv: "read",
+    readLines: "read",
+    write: "write",
+    writev: "write",
     writeFile: "write",
     writeFileSync: "write",
     writeSync: "write",
     appendFile: "write",
     appendFileSync: "write",
-    open: "read",
-    openSync: "read",
+    truncate: "write",
+    end: "write",
   },
   lua: {
     read: "read",
@@ -570,21 +694,46 @@ const METHODS: Record<Lang, Record<string, OpKind>> = {
   awk: {},
 };
 
-/** Names that open a path and hand back a handle. */
+/** Names that open a path and hand back a handle or stream. */
 const OPENERS: Record<Lang, Set<string>> = {
-  python: new Set(["open"]),
-  ruby: new Set(["open"]),
-  node: new Set(["openSync", "open"]),
-  lua: new Set(["open"]),
+  python: new Set(["open", "fdopen"]),
+  ruby: new Set(["open", "new", "sysopen", "for_fd"]),
+  node: new Set([
+    "openSync",
+    "open",
+    "createWriteStream",
+    "createReadStream",
+  ]),
+  lua: new Set(["open", "output", "input"]),
   awk: new Set(),
 };
 
 /** Modules whose `open`/read/write calls carry the path as first arg. */
 const MODULES: Record<Lang, Set<string>> = {
-  python: new Set(["pathlib", "Path"]),
-  ruby: new Set(["File", "IO", "Dir"]),
+  python: new Set([
+    "pathlib",
+    "Path",
+    "PosixPath",
+    "WindowsPath",
+    "io",
+    "codecs",
+    "os",
+    "gzip",
+    "bz2",
+    "lzma",
+  ]),
+  ruby: new Set(["File", "IO", "Dir", "Pathname"]),
   node: new Set(["fs", "require"]),
   lua: new Set(["io"]),
+  awk: new Set(),
+};
+
+/** Constructors that name a path without opening it. */
+const HOLDERS: Record<Lang, Set<string>> = {
+  python: new Set(["Path", "PosixPath", "WindowsPath"]),
+  ruby: new Set(["Pathname"]),
+  node: new Set(),
+  lua: new Set(),
   awk: new Set(),
 };
 
@@ -593,68 +742,561 @@ function walk(node: Node, visit: (n: Node) => void): void {
   for (const child of node.children) walk(child, visit);
 }
 
-/** Constructors that name a path without opening it. */
-const HOLDERS: Record<Lang, Set<string>> = {
-  python: new Set(["Path"]),
-  ruby: new Set(),
-  node: new Set(),
-  lua: new Set(),
-  awk: new Set(),
-};
-
-/**
- * Path carried by a chained holder receiver, e.g. `Path("a.txt")` in
- * `Path("a.txt").write_text(...)`. Text matching is enough here: the
- * receiver is a constructor call with a literal argument or nothing.
- */
-function holderPath(receiver: string, lang: Lang): string | undefined {
-  for (const holder of HOLDERS[lang]) {
-    const m = new RegExp(`^${holder}\\(\\s*["']([^"']+)["']\\s*\\)`).exec(
-      receiver,
-    );
-    if (m) return m[1];
-  }
-  return undefined;
-}
 /** Root module of a receiver: `fs.promises` and `require("fs").promises`. */
 function moduleRoot(receiver: string): string {
   return receiver.replace(/\(.*$/, "").split(".")[0] ?? "";
 }
+
+function isModuleReceiver(
+  receiver: string,
+  lang: Lang,
+  env: ProgramEnv,
+): boolean {
+  const root = moduleRoot(receiver);
+  if (MODULES[lang].has(root)) return true;
+  if (lang === "node" && env.fsAliases.has(root)) return true;
+  return false;
+}
+
+/** Resolve a path holder call AST node (`Path(p)`, `Pathname.new(p)`, etc.). */
+function holderCallPath(
+  node: Node | undefined,
+  lang: Lang,
+  vars: Vars,
+  env: ProgramEnv,
+): string | undefined {
+  if (!node || !CALL_TYPES.has(node.type)) return undefined;
+  const call = calleeParts(node, lang);
+  if (!call) return undefined;
+  if (HOLDERS[lang].has(call.name)) {
+    if (call.receiver !== "" && !isModuleReceiver(call.receiver, lang, env)) {
+      return undefined;
+    }
+    return pathOf(positionalArgs(call.args, lang)[0], vars);
+  }
+  if (
+    lang === "ruby" &&
+    call.name === "new" &&
+    HOLDERS.ruby.has(moduleRoot(call.receiver))
+  ) {
+    return pathOf(call.args[0], vars);
+  }
+  return undefined;
+}
+
+interface OpenResult {
+  path: string;
+  kind?: OpKind;
+  mode?: string;
+  holder?: boolean;
+}
+
+function extractMode(
+  modeNode: Node | undefined,
+  lang: Lang,
+): { kind: OpKind; mode?: string } {
+  const lit = literalOf(modeNode);
+  if (lit !== undefined) {
+    return { kind: openModeKind(lit, lang), mode: lit };
+  }
+  const flag = writeFlagMode(modeNode);
+  if (flag !== undefined) {
+    return { kind: "open-write", mode: flag };
+  }
+  return { kind: "read" };
+}
+
 function openTarget(
   call: CallInfo,
   lang: Lang,
   vars: Vars,
-): { path: string; kinds: OpKind[] } | undefined {
-  const holder = HOLDERS[lang].has(call.name);
-  if (!holder && !OPENERS[lang].has(call.name)) return undefined;
-  if (call.receiver !== "" && !MODULES[lang].has(moduleRoot(call.receiver))) {
+  env: ProgramEnv = envOf(vars),
+): OpenResult | undefined {
+  const pos = positionalArgs(call.args, lang);
+
+  // Path holder constructors: `Path(p)`, `pathlib.Path(p)`, `Pathname(p)`,
+  // `Pathname.new(p)` name a path without opening it.
+  if (HOLDERS[lang].has(call.name)) {
+    if (call.receiver !== "" && !isModuleReceiver(call.receiver, lang, env)) {
+      return undefined;
+    }
+    const path = pathOf(pos[0], vars);
+    return path !== undefined ? { path, holder: true } : undefined;
+  }
+  if (
+    lang === "ruby" &&
+    call.name === "new" &&
+    HOLDERS.ruby.has(moduleRoot(call.receiver))
+  ) {
+    const path = pathOf(pos[0], vars);
+    return path !== undefined ? { path, holder: true } : undefined;
+  }
+
+  // Resolve destructured/imported Node fs functions (`openSync(...)`).
+  const effectiveName =
+    lang === "node" && call.receiver === ""
+      ? (env.fsFuncs.get(call.name) ?? call.name)
+      : call.name;
+  const fromFsImport =
+    lang === "node" && call.receiver === "" && env.fsFuncs.has(call.name);
+
+  if (!OPENERS[lang].has(effectiveName)) return undefined;
+
+  // Holder or bound-Path receiver: `Path('a.txt').open('w')`,
+  // `p = Path('a.txt'); p.open('w')`, `Pathname('a.txt').open('w')`.
+  // Here the path comes from the receiver and the mode is `args[0]`.
+  if (call.receiver !== "" && effectiveName === "open") {
+    const fromHolder = holderCallPath(call.receiverNode, lang, vars, env);
+    const fromVar =
+      fromHolder === undefined && !isModuleReceiver(call.receiver, lang, env)
+        ? vars.get(call.receiver)
+        : undefined;
+    const recvPath = fromHolder ?? fromVar;
+    if (recvPath !== undefined) {
+      const modeNode =
+        pos[0] ??
+        (lang === "python" ? pythonKeywordArg(call.args, "mode") : undefined);
+      const { kind, mode } = extractMode(modeNode, lang);
+      return { path: recvPath, kind, mode };
+    }
+  }
+
+  if (
+    call.receiver !== "" &&
+    !isModuleReceiver(call.receiver, lang, env)
+  ) {
     return undefined;
   }
-  const path = pathOf(call.args[0], vars);
-  if (path === undefined) return undefined;
-  // A holder names a path without reading or writing it.
-  if (holder) return { path, kinds: [] };
-  if (lang === "node") {
-    const flags = literalOf(call.args[1]);
-    return { path, kinds: flags ? modeKinds(flags) : ["read", "write"] };
+  if (lang === "node" && call.receiver === "" && !fromFsImport) {
+    return undefined;
   }
-  return { path, kinds: modeKinds(literalOf(call.args[1])) };
+
+  // Resolve path from `args[0]` (or Python `file=` kwarg, or nested opener
+  // call such as `IO.open(IO.sysopen(p, 'w'))` / `os.fdopen(os.open(...))`).
+  const arg0 =
+    pos[0] ??
+    (lang === "python" ? pythonKeywordArg(call.args, "file") : undefined);
+  let path = pathOf(arg0, vars);
+  if (path === undefined && arg0 && CALL_TYPES.has(arg0.type)) {
+    const nested = calleeParts(arg0, lang);
+    const nestedTarget = nested ? openTarget(nested, lang, vars, env) : undefined;
+    if (nestedTarget) path = nestedTarget.path;
+  }
+  if (path === undefined) return undefined;
+
+  // Special openers with fixed direction.
+  if (lang === "node" && effectiveName === "createWriteStream") {
+    return { path, kind: "open-write", mode: "w" };
+  }
+  if (lang === "node" && effectiveName === "createReadStream") {
+    return { path, kind: "read", mode: "r" };
+  }
+  if (lang === "lua" && effectiveName === "output") {
+    return { path, kind: "open-write", mode: "w" };
+  }
+  if (lang === "lua" && effectiveName === "input") {
+    return { path, kind: "read", mode: "r" };
+  }
+
+  const modeNode =
+    pos[1] ??
+    (lang === "python" ? pythonKeywordArg(call.args, "mode") : undefined);
+  // Wrapping an existing file descriptor (`IO.open(fd)`, `os.fdopen(fd)`)
+  // without an explicit mode inherits the underlying open; bind the handle
+  // without emitting a separate `read` op.
+  const isFdWrapper =
+    (lang === "ruby" &&
+      call.receiver === "IO" &&
+      (effectiveName === "open" ||
+        effectiveName === "new" ||
+        effectiveName === "for_fd")) ||
+    (lang === "python" && effectiveName === "fdopen");
+  if (modeNode === undefined && isFdWrapper) {
+    return { path, holder: true };
+  }
+  const { kind, mode } = extractMode(modeNode, lang);
+  return { path, kind, mode };
 }
 
-/** Bind handle variables: `fh = open(p)`, `with open(p) as g`, `const f`. */
+/** True when a Node/JS require/import source refers to `fs` or `fs/promises`. */
+function isFsSpecifier(spec: string | undefined): boolean {
+  return (
+    spec === "fs" ||
+    spec === "node:fs" ||
+    spec === "fs/promises" ||
+    spec === "node:fs/promises"
+  );
+}
+
+/** True when a node reads raw stdin without parsing/transforming it. */
+function isStdinNode(
+  node: Node | undefined,
+  lang: Lang,
+  env: ProgramEnv,
+): boolean {
+  if (!node) return false;
+  if (node.type === "parenthesized_expression" || node.type === "parenthesized") {
+    return isStdinNode(node.namedChildren[0], lang, env);
+  }
+  if (node.type === "identifier") return env.stdinVars.has(node.text);
+  if (!CALL_TYPES.has(node.type)) return false;
+  const call = calleeParts(node, lang);
+  if (!call) return false;
+  if (lang === "python") {
+    if (
+      (call.receiver === "sys.stdin" || call.receiver === "sys.stdin.buffer") &&
+      (call.name === "read" ||
+        call.name === "readline" ||
+        call.name === "readlines")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (lang === "ruby") {
+    if (
+      (call.receiver === "$stdin" ||
+        call.receiver === "STDIN" ||
+        call.receiver === "ARGF") &&
+      (call.name === "read" ||
+        call.name === "readlines" ||
+        call.name === "gets")
+    ) {
+      return true;
+    }
+    return false;
+  }
+  if (lang === "node") {
+    const fnName =
+      call.receiver === ""
+        ? (env.fsFuncs.get(call.name) ?? call.name)
+        : call.name;
+    const isFs =
+      call.receiver === ""
+        ? env.fsFuncs.has(call.name)
+        : isModuleReceiver(call.receiver, "node", env);
+    if (isFs && (fnName === "readFileSync" || fnName === "readFile")) {
+      const target = call.args[0];
+      if (target?.text === "0" || literalOf(target) === "/dev/stdin") {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (lang === "lua") {
+    if (
+      call.receiver === "io" &&
+      call.name === "read" &&
+      env.luaInput === undefined
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+const SCALAR_LITERAL_TYPES = new Set([
+  "number",
+  "integer",
+  "float",
+  "true",
+  "false",
+  "none",
+  "null",
+  "nil",
+  "raw_string",
+  "string_literal",
+  "heredoc_body",
+]);
+
+const CONTAINER_LITERAL_TYPES = new Set([
+  "list",
+  "tuple",
+  "array",
+  "dictionary",
+  "object",
+  "hash",
+  "table_constructor",
+]);
+
 /**
- * Bind names to paths: handles (`fh = open(p)`, `with open(p) as g`) and
- * plain string variables (`p = 'a.txt'`), so a path survives indirection.
+ * True when an AST expression holds inline literal content (including
+ * escape sequences like `\n`, variables bound to literals, concatenations,
+ * literal containers, or pure literal wrappers like `Buffer.from("...")`).
+ */
+function isLiteralPayload(
+  node: Node | undefined,
+  lang: Lang,
+  env: ProgramEnv,
+  depth = 0,
+): boolean {
+  if (!node || depth > 12) return false;
+  if (
+    node.type === "parenthesized_expression" ||
+    node.type === "parenthesized" ||
+    node.type === "expression"
+  ) {
+    return isLiteralPayload(node.namedChildren[0], lang, env, depth + 1);
+  }
+  if (SCALAR_LITERAL_TYPES.has(node.type)) return true;
+  if (node.type === "string" || node.type === "template_string") {
+    const interps = node.children.filter(
+      (c) => c.type === "interpolation" || c.type === "template_substitution",
+    );
+    if (interps.length === 0) return true;
+    return interps.every((interp) => {
+      const expr =
+        interp.childForFieldName("expression") ?? interp.namedChildren[0];
+      return isLiteralPayload(expr, lang, env, depth + 1);
+    });
+  }
+  if (node.type === "concatenated_string") {
+    return node.namedChildren.every((c) =>
+      isLiteralPayload(c, lang, env, depth + 1),
+    );
+  }
+  if (node.type === "identifier") return env.literalVars.has(node.text);
+  if (CONTAINER_LITERAL_TYPES.has(node.type)) {
+    return node.namedChildren.every((child) => {
+      if (child.type === "pair" || child.type === "field") {
+        const val = child.childForFieldName("value") ?? child.namedChildren[1];
+        return isLiteralPayload(val, lang, env, depth + 1);
+      }
+      if (child.type === "shorthand_property_identifier") {
+        return env.literalVars.has(child.text);
+      }
+      return isLiteralPayload(child, lang, env, depth + 1);
+    });
+  }
+  if (
+    node.type === "binary_operator" ||
+    node.type === "binary_expression" ||
+    node.type === "binary"
+  ) {
+    const op =
+      node.childForFieldName("operator")?.text ??
+      node.children.find((c) => !c.isNamed)?.text ??
+      "";
+    if (op !== "+" && op !== ".." && op !== "*") return false;
+    const left = node.childForFieldName("left") ?? node.namedChildren[0];
+    const right = node.childForFieldName("right") ?? node.namedChildren[1];
+    return (
+      isLiteralPayload(left, lang, env, depth + 1) &&
+      isLiteralPayload(right, lang, env, depth + 1)
+    );
+  }
+  if (CALL_TYPES.has(node.type)) {
+    const call = calleeParts(node, lang);
+    if (!call) return false;
+    const pos = positionalArgs(call.args, lang);
+    // `Buffer.from("...")`
+    if (lang === "node" && call.receiver === "Buffer" && call.name === "from") {
+      return isLiteralPayload(pos[0], lang, env, depth + 1);
+    }
+    // `bytes("...", "utf-8")`, `textwrap.dedent("...")`
+    if (
+      lang === "python" &&
+      ((call.receiver === "" && call.name === "bytes") ||
+        (call.receiver === "textwrap" && call.name === "dedent"))
+    ) {
+      return isLiteralPayload(pos[0], lang, env, depth + 1);
+    }
+    // `json.dumps({...})` / `JSON.stringify({...})`
+    if (
+      (call.receiver === "json" && call.name === "dumps") ||
+      (call.receiver === "JSON" && call.name === "stringify")
+    ) {
+      return isLiteralPayload(pos[0], lang, env, depth + 1);
+    }
+    // `<lit>.encode()`, `<lit>.strip()`, `<lit>.trim()`, `<lit>.to_json`
+    if (
+      call.receiverNode &&
+      (call.name === "encode" ||
+        call.name === "strip" ||
+        call.name === "lstrip" ||
+        call.name === "rstrip" ||
+        call.name === "trim" ||
+        call.name === "to_json")
+    ) {
+      return isLiteralPayload(call.receiverNode, lang, env, depth + 1);
+    }
+    // `"\n".join(["a", "b"])` or `["a", "b"].join("\n")`
+    if (call.receiverNode && call.name === "join") {
+      const recvLit = isLiteralPayload(call.receiverNode, lang, env, depth + 1);
+      if (!recvLit) return false;
+      return (
+        pos.length === 0 ||
+        pos.every((a) => isLiteralPayload(a, lang, env, depth + 1))
+      );
+    }
+  }
+  return false;
+}
+
+/** True when every payload argument is inline literal content or raw stdin. */
+function isInlineWritePayload(
+  payloadNodes: (Node | undefined)[],
+  lang: Lang,
+  env: ProgramEnv,
+): boolean {
+  const present = payloadNodes.filter((n): n is Node => n !== undefined);
+  if (present.length === 0) return false;
+  return present.every(
+    (n) => isLiteralPayload(n, lang, env) || isStdinNode(n, lang, env),
+  );
+}
+
+/** Record Node `fs` module aliases and destructured imports into `env`. */
+function collectNodeFsImports(root: Node, env: ProgramEnv): void {
+  walk(root, (node) => {
+    if (node.type === "variable_declarator") {
+      const name = node.childForFieldName("name");
+      const value = node.childForFieldName("value");
+      if (!name || !value) return;
+      // Match `require('fs')`, `require('node:fs')`, `require('fs/promises')`,
+      // and `require('fs').promises`.
+      let reqCall: Node | undefined;
+      if (CALL_TYPES.has(value.type)) {
+        reqCall = value;
+      } else if (value.type === "member_expression") {
+        const obj = value.childForFieldName("object");
+        if (obj && CALL_TYPES.has(obj.type)) reqCall = obj;
+      }
+      if (!reqCall) return;
+      const call = calleeParts(reqCall, "node");
+      if (!call || call.receiver !== "" || call.name !== "require") return;
+      if (!isFsSpecifier(literalOf(call.args[0]))) return;
+      if (name.type === "identifier") {
+        env.fsAliases.add(name.text);
+      } else if (name.type === "object_pattern") {
+        for (const prop of name.namedChildren) {
+          if (prop.type === "shorthand_property_identifier_pattern") {
+            env.fsFuncs.set(prop.text, prop.text);
+          } else if (prop.type === "pair_pattern") {
+            const key = prop.childForFieldName("key")?.text;
+            const alias = prop.childForFieldName("value")?.text;
+            if (key && alias) env.fsFuncs.set(alias, key);
+          }
+        }
+      }
+      return;
+    }
+    if (node.type === "import_statement") {
+      const source = node.childForFieldName("source");
+      if (!isFsSpecifier(literalOf(source ?? undefined))) return;
+      walk(node, (sub) => {
+        if (sub.type === "import_clause") {
+          for (const child of sub.namedChildren) {
+            if (child.type === "identifier") env.fsAliases.add(child.text);
+          }
+        } else if (sub.type === "namespace_import") {
+          const id = sub.namedChildren.find((c) => c.type === "identifier");
+          if (id) env.fsAliases.add(id.text);
+        } else if (sub.type === "import_specifier") {
+          const orig = sub.childForFieldName("name")?.text;
+          const alias = sub.childForFieldName("alias")?.text ?? orig;
+          if (orig && alias) env.fsFuncs.set(alias, orig);
+        }
+      });
+    }
+  });
+}
+
+/** Extract the Nth identifier parameter of a JS callback/arrow function. */
+function jsFnParam(fn: Node | undefined, index: number): string | undefined {
+  if (!fn) return undefined;
+  if (fn.type !== "arrow_function" && fn.type !== "function_expression") {
+    return undefined;
+  }
+  const single = fn.childForFieldName("parameter");
+  if (single) {
+    return index === 0 && single.type === "identifier"
+      ? single.text
+      : undefined;
+  }
+  const params = fn.childForFieldName("parameters");
+  if (!params) return undefined;
+  const param = params.namedChildren[index];
+  return param?.type === "identifier" ? param.text : undefined;
+}
+
+/** Extract Ruby block parameter identifier: `{ |f| ... }` or `do |f| ... end`. */
+function rubyBlockParam(callNode: Node): string | undefined {
+  const block = callNode.childForFieldName("block");
+  const params = block?.childForFieldName("parameters");
+  const id = params?.namedChildren.find((c) => c.type === "identifier");
+  return id?.text;
+}
+
+/**
+ * Bind names to paths: handles (`fh = open(p)`, `with open(p) as g`,
+ * `File.open(p) { |f| ... }`, `fs.promises.open(p).then(h => ...)`), plain
+ * string path variables (`p = 'a.txt'`), and inline-literal / stdin variables.
  */
 function collectBindings(root: Node, lang: Lang, vars: Vars): void {
+  const env = envOf(vars);
+  if (lang === "node") collectNodeFsImports(root, env);
+
   walk(root, (node) => {
+    // Track literal-valued and stdin-valued variables from assignments.
+    if (
+      node.type === "assignment" ||
+      node.type === "assignment_expression" ||
+      node.type === "variable_declarator"
+    ) {
+      const left =
+        node.childForFieldName("left") ?? node.childForFieldName("name");
+      const right =
+        node.childForFieldName("right") ?? node.childForFieldName("value");
+      if (left?.type === "identifier" && right) {
+        if (isLiteralPayload(right, lang, env)) {
+          env.literalVars.add(left.text);
+        } else {
+          env.literalVars.delete(left.text);
+        }
+        if (isStdinNode(right, lang, env)) {
+          env.stdinVars.add(left.text);
+        } else {
+          env.stdinVars.delete(left.text);
+        }
+      }
+    } else if (lang === "lua" && node.type === "assignment_statement") {
+      const varList = node.children.find((c) => c.type === "variable_list");
+      const expList = node.children.find((c) => c.type === "expression_list");
+      const id = varList?.children.find((c) => c.type === "identifier");
+      const rhs = expList?.namedChildren[0];
+      if (id && rhs) {
+        if (isLiteralPayload(rhs, lang, env)) env.literalVars.add(id.text);
+        else env.literalVars.delete(id.text);
+        if (isStdinNode(rhs, lang, env)) env.stdinVars.add(id.text);
+        else env.stdinVars.delete(id.text);
+      }
+    }
+
     const call = CALL_TYPES.has(node.type)
       ? calleeParts(node, lang)
       : undefined;
     if (call) {
-      const target = openTarget(call, lang, vars);
-      const name = target ? bindingNameOf(node, lang) : undefined;
-      if (name && target) vars.set(name, target.path);
+      const target = openTarget(call, lang, vars, env);
+      if (target) {
+        if (lang === "lua" && call.receiver === "io") {
+          if (call.name === "output") env.luaOutput = target.path;
+          if (call.name === "input") env.luaInput = target.path;
+        }
+        const name = bindingNameOf(node, lang);
+        if (name) vars.set(name, target.path);
+        if (lang === "ruby") {
+          const blockVar = rubyBlockParam(node);
+          if (blockVar) vars.set(blockVar, target.path);
+        }
+        if (lang === "node") {
+          // `fs.open(p, flags, (err, fd) => ...)` -> 2nd callback param is fd.
+          const lastArg = call.args[call.args.length - 1];
+          const fdParam = jsFnParam(lastArg, 1);
+          if (fdParam) vars.set(fdParam, target.path);
+        }
+      }
       return;
     }
     const bound = bindingNameOf(node, lang);
@@ -669,8 +1311,12 @@ const PATHISH = /^[^"'\s]*[./][^"'\s]*$/;
 
 /** Name bound to this call expression, if the AST binds it. */
 function bindingNameOf(node: Node, lang: Lang): string | undefined {
-  const parent = node.parent;
+  let parent = node.parent;
   if (!parent) return undefined;
+  if (lang === "node" && parent.type === "await_expression") {
+    parent = parent.parent;
+    if (!parent) return undefined;
+  }
   if (lang === "lua") {
     // function_call -> expression_list -> assignment_statement -> variable_list
     let level: Node | null = parent;
@@ -682,7 +1328,21 @@ function bindingNameOf(node: Node, lang: Lang): string | undefined {
     }
     return undefined;
   }
-  if (parent.type === "assignment" || parent.type === "augmented_assignment") {
+  if (lang === "node" && parent.type === "member_expression") {
+    // `fs.promises.open(p, 'w').then(h => ...)`
+    const prop = parent.childForFieldName("property")?.text;
+    const thenCall = parent.parent;
+    if (prop === "then" && thenCall && CALL_TYPES.has(thenCall.type)) {
+      const thenInfo = calleeParts(thenCall, "node");
+      const h = jsFnParam(thenInfo?.args[0], 0);
+      if (h) return h;
+    }
+  }
+  if (
+    parent.type === "assignment" ||
+    parent.type === "augmented_assignment" ||
+    parent.type === "assignment_expression"
+  ) {
     const left = parent.childForFieldName("left") ?? parent.children[0];
     if (left?.type === "identifier") return left.text;
     return undefined;
@@ -701,21 +1361,114 @@ function bindingNameOf(node: Node, lang: Lang): string | undefined {
   return undefined;
 }
 
-/** Read/seek/write through a handle receiver bound to a path. */
+/** Resolve a handle expression (bound var or chained non-holder opener call). */
+function handlePathOf(
+  receiver: string,
+  receiverNode: Node | undefined,
+  lang: Lang,
+  vars: Vars,
+  env: ProgramEnv,
+): string | undefined {
+  if (receiver !== "") {
+    const bound = vars.get(receiver);
+    if (bound !== undefined) return bound;
+  }
+  if (receiverNode && CALL_TYPES.has(receiverNode.type)) {
+    const inner = calleeParts(receiverNode, lang);
+    if (inner) {
+      const target = openTarget(inner, lang, vars, env);
+      if (target && !target.holder) return target.path;
+    }
+  }
+  return undefined;
+}
+
+/** Read/seek/write through a handle receiver bound to a path or chained open. */
 function handleOps(node: Node, lang: Lang, vars: Vars): Op[] {
+  const env = envOf(vars);
   const ops: Op[] = [];
   walk(node, (n) => {
+    // Ruby `f << 'x'` parses as a `binary` node, not a `call`.
+    if (lang === "ruby" && n.type === "binary") {
+      const op =
+        n.childForFieldName("operator")?.text ??
+        n.children.find((c) => !c.isNamed)?.text;
+      if (op !== "<<") return;
+      const left = n.childForFieldName("left") ?? undefined;
+      const right = n.childForFieldName("right") ?? undefined;
+      if (!left) return;
+      const path = handlePathOf(left.text, left, lang, vars, env);
+      if (path === undefined) return;
+      ops.push({
+        kind: "write",
+        path,
+        via: `${left.text} << ...`,
+        inlinePayload: isInlineWritePayload([right], lang, env),
+        at: n.startIndex,
+        end: n.endIndex,
+      });
+      return;
+    }
+
     if (!CALL_TYPES.has(n.type)) return;
     const call = calleeParts(n, lang);
     if (!call) return;
 
-    const target = openTarget(call, lang, vars);
+    // Python `print('...', file=f)` writes through the bound handle `f`.
+    if (lang === "python" && call.receiver === "" && call.name === "print") {
+      const fileArg = pythonKeywordArg(call.args, "file");
+      if (fileArg) {
+        const path = handlePathOf(fileArg.text, fileArg, lang, vars, env);
+        if (path !== undefined) {
+          const pos = positionalArgs(call.args, lang);
+          ops.push({
+            kind: "write",
+            path,
+            via: `print(..., file=${fileArg.text})`,
+            inlinePayload: isInlineWritePayload(pos, lang, env),
+            at: n.startIndex,
+            end: n.endIndex,
+          });
+          return;
+        }
+      }
+    }
+
+    // Python `json.dump(obj, f)` / `yaml.dump(obj, f)` / `pickle.dump(obj, f)`.
+    if (
+      lang === "python" &&
+      (call.name === "dump" || call.name === "safe_dump") &&
+      (call.receiver === "json" ||
+        call.receiver === "yaml" ||
+        call.receiver === "pickle")
+    ) {
+      const pos = positionalArgs(call.args, lang);
+      const handleArg = pos[1];
+      if (handleArg) {
+        const path = handlePathOf(handleArg.text, handleArg, lang, vars, env);
+        if (path !== undefined) {
+          ops.push({
+            kind: "write",
+            path,
+            via: `${call.receiver}.${call.name}()`,
+            inlinePayload: isInlineWritePayload([pos[0]], lang, env),
+            at: n.startIndex,
+            end: n.endIndex,
+          });
+          return;
+        }
+      }
+    }
+
+    const target = openTarget(call, lang, vars, env);
     if (target) {
-      for (const kind of target.kinds) {
+      if (!target.holder && target.kind !== undefined) {
+        const sep = call.sep ?? ".";
         ops.push({
-          kind,
+          kind: target.kind,
           path: target.path,
-          via: `${call.receiver ? call.receiver + "." : ""}${call.name}()`,
+          via: `${call.receiver ? call.receiver + sep : ""}${call.name}()`,
+          ...(target.mode !== undefined ? { mode: target.mode } : {}),
           at: n.startIndex,
           end: n.endIndex,
         });
@@ -725,42 +1478,73 @@ function handleOps(node: Node, lang: Lang, vars: Vars): Op[] {
 
     const methodKind = METHODS[lang][call.name];
     if (methodKind === undefined) return;
-    const path = vars.get(call.receiver);
-    if (path === undefined) return;
-    // `fs.write(fd, buf)` writes from a buffer the program holds, and
-    // `fs.open*` hands out a descriptor; neither reads then rewrites.
-    if (
-      lang === "node" && (call.name === "write" || call.name.startsWith("open"))
-    ) {
+    // Node `ws.end()` with 0 args closes the stream without writing content.
+    if (lang === "node" && call.name === "end" && call.args.length === 0) {
       return;
     }
-    ops.push({
+    const path = handlePathOf(
+      call.receiver,
+      call.receiverNode,
+      lang,
+      vars,
+      env,
+    );
+    if (path === undefined) return;
+
+    const sep = call.sep ?? ".";
+    const op: Op = {
       kind: methodKind,
       path,
-      via: `${call.receiver}.${call.name}()`,
+      via: `${call.receiver}${sep}${call.name}()`,
       at: n.startIndex,
       end: n.endIndex,
-    });
+    };
+    if (methodKind === "write") {
+      if (call.name === "truncate") {
+        op.inlinePayload = true;
+      } else {
+        const pos = positionalArgs(call.args, lang);
+        op.inlinePayload = isInlineWritePayload(pos, lang, env);
+      }
+    }
+    ops.push(op);
   });
   return ops;
 }
 
 /**
- * Static module calls that carry both the path and the content, e.g.
- * `fs.writeFileSync(p, s)` after `s = fs.readFileSync(p)`. The read form
- * is `File.read(p)` / `fs.readFileSync(p)` / `Path(p).read_text()`.
+ * Static module / holder calls that carry path + content, e.g.
+ * `fs.writeFileSync(p, s)`, `fs.writeSync(fd, s)`, `File.write(p, s)`,
+ * `Path(p).write_text(s)`, `os.write(fd, b)`, and Lua `io.write(...)`.
  */
 function staticOps(root: Node, lang: Lang, vars: Vars): Op[] {
+  const env = envOf(vars);
   const ops: Op[] = [];
   const direct: Record<Lang, { read: string[]; write: string[] }> = {
     python: {
       read: ["read", "read_text", "read_bytes", "readlines"],
       write: ["write", "write_text", "write_bytes"],
     },
-    ruby: { read: ["read", "readlines"], write: ["write", "binwrite"] },
+    ruby: {
+      read: ["read", "readlines", "binread", "foreach"],
+      write: ["write", "binwrite", "truncate"],
+    },
     node: {
-      read: ["readFileSync", "readFile"],
-      write: ["writeFileSync", "writeFile", "appendFileSync", "appendFile"],
+      read: ["readFileSync", "readFile", "readSync", "read", "readvSync", "readv"],
+      write: [
+        "writeFileSync",
+        "writeFile",
+        "appendFileSync",
+        "appendFile",
+        "writeSync",
+        "write",
+        "writevSync",
+        "writev",
+        "truncateSync",
+        "truncate",
+        "ftruncateSync",
+        "ftruncate",
+      ],
     },
     lua: { read: ["lines", "read"], write: ["write"] },
     awk: { read: [], write: [] },
@@ -768,57 +1552,86 @@ function staticOps(root: Node, lang: Lang, vars: Vars): Op[] {
   walk(root, (node) => {
     if (!CALL_TYPES.has(node.type)) return;
     const call = calleeParts(node, lang);
-    if (!call || call.receiver === "") return;
-    // Bound handles are handled by handleOps; here only modules and
-    // holders carry the path as their first argument.
-    if (!MODULES[lang].has(moduleRoot(call.receiver))) return;
-    const path =
-      holderPath(call.receiver, lang) ?? pathOf(call.args[0], vars);
+    if (!call) return;
+
+    // Lua `io.write(...)` / `io.read(...)` using default `io.output`/`io.input`.
+    if (lang === "lua" && call.receiver === "io") {
+      if (call.name === "write" && env.luaOutput !== undefined) {
+        ops.push({
+          kind: "write",
+          path: env.luaOutput,
+          via: "io.write()",
+          inlinePayload: isInlineWritePayload(call.args, lang, env),
+          at: node.startIndex,
+          end: node.endIndex,
+        });
+        return;
+      }
+      if (call.name === "read" && env.luaInput !== undefined) {
+        ops.push({
+          kind: "read",
+          path: env.luaInput,
+          via: "io.read()",
+          at: node.startIndex,
+          end: node.endIndex,
+        });
+        return;
+      }
+    }
+
+    // Resolve destructured Node fs functions (`writeFileSync(...)`).
+    const effectiveName =
+      lang === "node" && call.receiver === ""
+        ? (env.fsFuncs.get(call.name) ?? call.name)
+        : call.name;
+    const fromFsImport =
+      lang === "node" && call.receiver === "" && env.fsFuncs.has(call.name);
+
+    const holder = holderCallPath(call.receiverNode, lang, vars, env);
+    if (holder === undefined) {
+      if (call.receiver === "" && !fromFsImport) return;
+      if (
+        call.receiver !== "" &&
+        !isModuleReceiver(call.receiver, lang, env)
+      ) {
+        return;
+      }
+    }
+
+    const pos = positionalArgs(call.args, lang);
+    const path = holder ?? pathOf(pos[0], vars);
     if (path === undefined) return;
+    // Do not count reading `/dev/stdin` as reading an external data file.
+    if (path === "/dev/stdin") return;
+
     const table = direct[lang];
-    if (table.read.includes(call.name)) {
+    const via = `${call.receiver ? call.receiver + "." : ""}${call.name}()`;
+    if (table.read.includes(effectiveName)) {
       ops.push({
         kind: "read",
         path,
-        via: `${call.receiver}.${call.name}()`,
+        via,
         at: node.startIndex,
         end: node.endIndex,
       });
-    } else if (table.write.includes(call.name)) {
+    } else if (table.write.includes(effectiveName)) {
+      const isTruncate =
+        effectiveName === "truncate" ||
+        effectiveName === "truncateSync" ||
+        effectiveName === "ftruncate" ||
+        effectiveName === "ftruncateSync";
+      const payloadNodes = holder !== undefined ? pos : [pos[1]];
       ops.push({
         kind: "write",
         path,
-        via: `${call.receiver}.${call.name}()`,
+        via,
+        inlinePayload: isTruncate
+          ? true
+          : isInlineWritePayload(payloadNodes, lang, env),
         at: node.startIndex,
         end: node.endIndex,
       });
     }
-  });
-  return ops;
-}
-
-/** Lua `io.open(p, mode)` returns a handle used as `h:write(...)`. */
-function luaHandleOps(root: Node, vars: Vars): Op[] {
-  const ops: Op[] = [];
-  walk(root, (node) => {
-    if (node.type !== "method_index_expression") return;
-    const names = node.children
-      .filter((c) => c.type === "identifier")
-      .map((c) => c.text);
-    const method = names[names.length - 1];
-    const owner = names.slice(0, -1).join(".");
-    const path = vars.get(owner);
-    if (path === undefined || !method) return;
-    const kind = METHODS.lua[method];
-    if (kind === undefined) return;
-    const call = node.parent;
-    ops.push({
-      kind,
-      path,
-      via: `${owner}:${method}()`,
-      at: call?.startIndex ?? node.startIndex,
-      end: call?.endIndex ?? node.endIndex,
-    });
   });
   return ops;
 }
@@ -872,31 +1685,22 @@ function awkOps(root: Node): Op[] {
 
 function programOps(root: Node, lang: Lang, vars: Vars): Op[] {
   if (lang === "awk") return awkOps(root);
-  return [
-    ...handleOps(root, lang, vars),
-    ...staticOps(root, lang, vars),
-    ...(lang === "lua" ? luaHandleOps(root, vars) : []),
-  ];
-}
-
-/** Literal content handed to a write call, i.e. data the program holds. */
-function literalAfter(node: Node, ...operators: string[]): Node | undefined {
-  for (const child of node.children) {
-    if (operators.includes(child.text)) continue;
-    if (STRING_TYPES.has(child.type)) return child;
-  }
-  return undefined;
+  return [...handleOps(root, lang, vars), ...staticOps(root, lang, vars)];
 }
 
 // ---------------------------------------------------------------------
 // The rule
 // ---------------------------------------------------------------------
 
+type FindingKind = "read-write" | "open-write" | "inline-write";
+
 interface Finding {
+  kind: FindingKind;
   lang: Lang;
   path: string;
   readVia: string;
   writeVia: string;
+  openMode?: string;
 }
 
 /** One file operation, as the log records it. */
@@ -904,6 +1708,8 @@ interface OpTrace {
   kind: OpKind;
   path: string;
   via: string;
+  mode?: string;
+  inlinePayload?: boolean;
   at: number;
 }
 
@@ -963,11 +1769,14 @@ function redirectFinding(
   for (const target of targets) {
     const read = ops.find(
       (o) =>
-        (o.kind === "read" || o.kind === "seek") &&
+        (o.kind === "read" ||
+          o.kind === "seek" ||
+          (o.kind === "open-write" && /[r+]/.test(o.mode ?? ""))) &&
         samePath(o.path, target, cwd),
     );
     if (!read) continue;
     return {
+      kind: "read-write",
       lang,
       path: read.path,
       readVia: read.via,
@@ -978,9 +1787,14 @@ function redirectFinding(
 }
 
 /**
- * Rule: one path is touched both ways — read or seek, and a write of content.
- * Order is not a defence: `open(p, 'w')` truncates the file before a later
- * read of it, and a read followed by a write overwrites what was read.
+ * Rules:
+ * 1. Read-modify-write: a path is read/seeked and written in the same program,
+ *    regardless of statement order.
+ * 2. Inline-content write: a write call emits inline literal content (or raw
+ *    stdin passthrough) directly to a file instead of using the harness tools.
+ * 3. Open-for-write + write: a path is opened in a write-permitting mode and
+ *    written to, unless the program is extracting data from a different file
+ *    with a non-literal payload.
  */
 function orderFinding(
   ops: Op[],
@@ -989,23 +1803,73 @@ function orderFinding(
 ): Finding | undefined {
   let best: (Finding & { at: number }) | undefined;
   for (const write of ops.filter((o) => o.kind === "write")) {
-    const reads = ops.filter(
+    // Rule 1: same-file read/seek + write (order is not a defence).
+    const readPartner = ops.find(
       (o) =>
         o !== write &&
         (o.kind === "read" || o.kind === "seek") &&
         samePath(o.path, write.path, cwd),
     );
-    if (reads.length === 0) continue;
-    const read = reads[0];
-    if (!read) continue;
-    if (!best || write.at < best.at) {
-      best = {
+    let candidate: (Finding & { at: number }) | undefined;
+    if (readPartner) {
+      candidate = {
+        kind: "read-write",
         lang,
-        path: read.path,
-        readVia: read.via,
+        path: readPartner.path,
+        readVia: readPartner.via,
         writeVia: write.via,
         at: write.at,
       };
+    } else if (lang !== "awk") {
+      const openPartner = ops.find(
+        (o) =>
+          o !== write &&
+          o.kind === "open-write" &&
+          samePath(o.path, write.path, cwd),
+      );
+      const hasOtherRead = ops.some(
+        (o) => o.kind === "read" && !samePath(o.path, write.path, cwd),
+      );
+      if (write.inlinePayload === true) {
+        candidate = openPartner
+          ? {
+              kind: "open-write",
+              lang,
+              path: openPartner.path,
+              readVia: openPartner.via,
+              writeVia: write.via,
+              openMode: openPartner.mode,
+              at: write.at,
+            }
+          : {
+              kind: "inline-write",
+              lang,
+              path: write.path,
+              readVia: "inline",
+              writeVia: write.via,
+              at: write.at,
+            };
+      } else if (openPartner && !hasOtherRead) {
+        candidate = {
+          kind: "open-write",
+          lang,
+          path: openPartner.path,
+          readVia: openPartner.via,
+          writeVia: write.via,
+          openMode: openPartner.mode,
+          at: write.at,
+        };
+      }
+    }
+    if (!candidate) continue;
+    if (
+      !best ||
+      candidate.at < best.at ||
+      (candidate.at === best.at &&
+        candidate.kind === "read-write" &&
+        best.kind !== "read-write")
+    ) {
+      best = candidate;
     }
   }
   return best;
@@ -1091,6 +1955,10 @@ async function collectCommands(
             kind: o.kind,
             path: o.path,
             via: o.via,
+            ...(o.mode !== undefined ? { mode: o.mode } : {}),
+            ...(o.inlinePayload !== undefined
+              ? { inlinePayload: o.inlinePayload }
+              : {}),
             at: o.at,
           }));
         }
@@ -1134,18 +2002,34 @@ async function collectCommands(
 // ---------------------------------------------------------------------
 
 const FIX =
-  "Use the harness file tools: `read` the target, then `replace`, " +
-  "`replace_match` or `insert` to change it. Do not read a file and write " +
-  "it back from inside an interpreter one-liner.";
+  "Use the harness file tools: `read` and `replace`/`replace_match`/`insert` " +
+  "to edit an existing file, or `write` to create or overwrite one. For a " +
+  "multi-step script, `write` it to disk (e.g. a scratch directory) and " +
+  "execute that file instead — running a script file is allowed.";
 
 function reasonFor(verdict: Verdict): string {
   const parts: string[] = [];
   for (const f of verdict.findings) {
-    parts.push(
-      `the inline ${f.lang} program reads ${JSON.stringify(f.path)} ` +
-        `(${f.readVia}) and writes content to the same file ` +
-        `(${f.writeVia})`,
-    );
+    if (f.kind === "open-write") {
+      const modeText =
+        f.openMode !== undefined ? ` (mode ${JSON.stringify(f.openMode)})` : "";
+      parts.push(
+        `the inline ${f.lang} program opens ${JSON.stringify(f.path)} ` +
+          `for writing${modeText} via ${f.readVia} and writes content to ` +
+          `the same file (${f.writeVia})`,
+      );
+    } else if (f.kind === "inline-write") {
+      parts.push(
+        `the inline ${f.lang} program writes inline content directly to ` +
+          `${JSON.stringify(f.path)} (${f.writeVia})`,
+      );
+    } else {
+      parts.push(
+        `the inline ${f.lang} program reads ${JSON.stringify(f.path)} ` +
+          `(${f.readVia}) and writes content to the same file ` +
+          `(${f.writeVia})`,
+      );
+    }
   }
   if (parts.length === 0) return "";
   return `BLOCKED: ${parts.join("; ")}.\n${FIX}`;

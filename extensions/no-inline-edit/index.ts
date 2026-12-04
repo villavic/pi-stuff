@@ -30,9 +30,14 @@
  * When a grammar is missing or a parse fails the call is allowed and
  * reported: a shape heuristic over raw text would block legitimate
  * commands, and a false block is worse than a missed one.
+ * Every call is recorded. `DEBUG` below writes one JSON line per bash
+ * call — including the calls it allows — to
+ * `~/.pi/agent/extensions/no-inline-edit/logs/`. A missed shape looks
+ * exactly like an extension that never ran, and only the record tells
+ * those two apart.
  */
 
-import { existsSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -43,6 +48,65 @@ import {
   type ExtensionAPI,
 } from "@earendil-works/pi-coding-agent";
 
+
+// ---------------------------------------------------------------------
+// Debug log
+// ---------------------------------------------------------------------
+
+/**
+ * While `true`, every bash call this extension sees is written to
+ * `~/.pi/agent/extensions/no-inline-edit/logs/gate-YYYY-MM-DD.jsonl`,
+ * one JSON object per line: the command, what it parsed to, the file
+ * operations found, and the decision. The calls it allows are the reason
+ * the log exists — a shape it does not catch looks identical to an
+ * extension that never ran, and only a record tells those apart.
+ *
+ * The toggle is this constant rather than the environment: the log is a
+ * property of the code under test, so a run and its log cannot disagree
+ * about which build produced them. Set it to `false` and nothing is
+ * written.
+ */
+const DEBUG = false;
+
+/**
+ * Absolute, beside the installed extensions: a `pi -e` run from a
+ * checkout writes here rather than into the checkout, so one directory
+ * holds every run and one `tail` follows them all.
+ */
+const LOG_DIR = join(getAgentDir(), "extensions", "no-inline-edit", "logs");
+
+/** Tells several processes sharing one day's file apart. */
+const RUN_ID = `${process.pid}-${new Date()
+  .toISOString()
+  .slice(0, 19)
+  .replace(/[-:T]/g, "")}`;
+
+/** The inline program is clipped in the log; the command carries it whole. */
+const MAX_SOURCE = 4000;
+const clip = (text: string) =>
+  text.length > MAX_SOURCE ? text.slice(0, MAX_SOURCE) : text;
+
+let logBroken = false;
+
+/** Append one record. Never throws: a broken log must not break the gate. */
+function logRecord(record: Record<string, unknown>, dir = LOG_DIR): void {
+  if (!DEBUG) return;
+  try {
+    mkdirSync(dir, { recursive: true });
+    const stamp = new Date().toISOString();
+    appendFileSync(
+      join(dir, `gate-${stamp.slice(0, 10)}.jsonl`),
+      `${JSON.stringify({ ts: stamp, run: RUN_ID, ...record })}\n`,
+    );
+  } catch (error) {
+    if (!logBroken) {
+      logBroken = true;
+      console.error(
+        `no-inline-edit: debug log write failed: ${String(error)}`,
+      );
+    }
+  }
+}
 
 type Lang = "python" | "ruby" | "node" | "lua" | "awk";
 
@@ -274,13 +338,14 @@ interface InlineBody {
 function inlineBodies(
   name: string,
   args: Node[],
-): { bodies: InlineBody[]; shell: string | undefined } {
+): { program: string; bodies: InlineBody[]; shell: string | undefined } {
   const { program, rest } = realProgram(name, args);
 
   if (SHELLS.has(program) && rest.some((a) => SHELL_FLAGS.has(a.text))) {
     const at = rest.findIndex((a) => SHELL_FLAGS.has(a.text));
     const body = rest[at + 1];
     return {
+      program,
       bodies: [],
       shell: body ? operandText(body) : undefined,
     };
@@ -289,10 +354,10 @@ function inlineBodies(
   const lang = langOf(program);
   const spec = lang ? INLINE[lang] : undefined;
   const bodies: InlineBody[] = [];
-  if (!lang || !spec) return { bodies, shell: undefined };
+  if (!lang || !spec) return { program, bodies, shell: undefined };
   // `-f`/`--file` runs a script file: no inline program to analyze.
   if (rest.some((a) => a.text === "-f" || a.text === "--file")) {
-    return { bodies, shell: undefined };
+    return { program, bodies, shell: undefined };
   }
 
   for (let j = 0; j < rest.length; j += 1) {
@@ -313,7 +378,7 @@ function inlineBodies(
       break;
     }
   }
-  return { bodies, shell: undefined };
+  return { program, bodies, shell: undefined };
 }
 
 // ---------------------------------------------------------------------
@@ -834,10 +899,53 @@ interface Finding {
   writeVia: string;
 }
 
+/** One file operation, as the log records it. */
+interface OpTrace {
+  kind: OpKind;
+  path: string;
+  via: string;
+  at: number;
+}
+
+/** One inline program: what was analyzed and what came out of it. */
+interface BodyTrace {
+  lang: Lang;
+  /** Command name as written, e.g. `python3`. */
+  program: string;
+  /** Clipped to MAX_SOURCE; the record's command carries it whole. */
+  source: string;
+  sourceBytes: number;
+  sourceTruncated: boolean;
+  /** False when the grammar did not load or the parse threw. */
+  parsed: boolean;
+  /** Names bound to a path: handles and plain string variables. */
+  bindings: Record<string, string>;
+  ops: OpTrace[];
+  finding?: Finding;
+}
+
+/** One shell command inside the call. */
+interface StepTrace {
+  /** 0 is the command as typed; higher nests inside `bash -c`. */
+  depth: number;
+  name: string;
+  /** Program after stepping over `env`/`timeout`/`nohup`. */
+  program: string;
+  /** Files the shell truncates: `> f`, `>| f`. */
+  targets: string[];
+  /** Present when this command is a shell with `-c`. */
+  shell?: string;
+  bodies: BodyTrace[];
+}
+
 interface Verdict {
   findings: Finding[];
   /** Languages whose grammar failed to load, reported once per call. */
   unanalyzed: Lang[];
+  /** Why nothing was analyzed at all, e.g. a grammar that is not there. */
+  note?: string;
+  /** Filled only when the caller asks for a trace. */
+  steps: StepTrace[];
 }
 
 function samePath(a: string, b: string, cwd: string): boolean {
@@ -912,14 +1020,22 @@ const MAX_SHELL_DEPTH = 3;
 async function analyzeCommand(
   command: string,
   cwd: string,
+  options: { trace?: boolean } = {},
 ): Promise<Verdict> {
-  const verdict: Verdict = { findings: [], unanalyzed: [] };
+  const trace = options.trace === true;
+  const verdict: Verdict = { findings: [], unanalyzed: [], steps: [] };
   const bash = await getParser("bash");
-  if (!bash) return verdict;
+  if (!bash) {
+    verdict.note = "the bash grammar is unavailable, nothing was analyzed";
+    return verdict;
+  }
   const tree = parseTree(bash, command);
-  if (!tree) return verdict;
+  if (!tree) {
+    verdict.note = "the bash parse failed, nothing was analyzed";
+    return verdict;
+  }
   try {
-    await collectCommands(tree.rootNode, cwd, verdict, 0);
+    await collectCommands(tree.rootNode, cwd, verdict, 0, trace);
   } finally {
     tree.delete();
   }
@@ -931,6 +1047,7 @@ async function collectCommands(
   cwd: string,
   verdict: Verdict,
   depth: number,
+  trace: boolean,
 ): Promise<void> {
   const commands: Node[] = [];
   walk(root, (node) => {
@@ -938,12 +1055,27 @@ async function collectCommands(
   });
   for (const node of commands) {
     const { name, args } = commandParts(node);
-    const { bodies, shell } = inlineBodies(name, args);
+    const { program, bodies, shell } = inlineBodies(name, args);
     const targets = truncateTargets(node);
+    const step: StepTrace = { depth, name, program, targets, bodies: [] };
+    if (trace && shell !== undefined) step.shell = clip(shell);
+    if (trace) verdict.steps.push(step);
+
     for (const body of bodies) {
       const grammar = await getParser(body.lang);
-      const program = grammar ? parseTree(grammar, body.source) : undefined;
-      if (!program) {
+      const bodyTree = grammar ? parseTree(grammar, body.source) : undefined;
+      const bodyTrace: BodyTrace = {
+        lang: body.lang,
+        program: body.program,
+        source: clip(body.source),
+        sourceBytes: body.source.length,
+        sourceTruncated: body.source.length > MAX_SOURCE,
+        parsed: bodyTree !== undefined,
+        bindings: {},
+        ops: [],
+      };
+      if (trace) step.bodies.push(bodyTrace);
+      if (!bodyTree) {
         if (!verdict.unanalyzed.includes(body.lang)) {
           verdict.unanalyzed.push(body.lang);
         }
@@ -951,8 +1083,17 @@ async function collectCommands(
       }
       try {
         const vars: Vars = new Map();
-        collectBindings(program.rootNode, body.lang, vars);
-        const ops = programOps(program.rootNode, body.lang, vars);
+        collectBindings(bodyTree.rootNode, body.lang, vars);
+        const ops = programOps(bodyTree.rootNode, body.lang, vars);
+        if (trace) {
+          bodyTrace.bindings = Object.fromEntries(vars);
+          bodyTrace.ops = ops.map((o) => ({
+            kind: o.kind,
+            path: o.path,
+            via: o.via,
+            at: o.at,
+          }));
+        }
         const finding =
           orderFinding(ops, body.lang, cwd) ??
           redirectFinding(ops, body.lang, targets, cwd);
@@ -961,17 +1102,25 @@ async function collectCommands(
           !verdict.findings.some((f) => f.path === finding.path)
         ) {
           verdict.findings.push(finding);
+          if (trace) bodyTrace.finding = finding;
         }
       } finally {
-        program.delete();
+        bodyTree.delete();
       }
     }
+
     if (shell && depth < MAX_SHELL_DEPTH) {
       const bashParser = await getParser("bash");
       const inner = bashParser ? parseTree(bashParser, shell) : undefined;
       if (inner) {
         try {
-          await collectCommands(inner.rootNode, cwd, verdict, depth + 1);
+          await collectCommands(
+            inner.rootNode,
+            cwd,
+            verdict,
+            depth + 1,
+            trace,
+          );
         } finally {
           inner.delete();
         }
@@ -1004,17 +1153,57 @@ function reasonFor(verdict: Verdict): string {
 
 
 export default function noInlineEditExtension(pi: ExtensionAPI) {
+  // One record per process: proves the extension loaded and which grammars
+  // it can reach. A verdict only means something if the grammar was there.
+  const grammars: Record<string, string | null> = {};
+  for (const kind of Object.keys(GRAMMARS) as ("bash" | Lang)[]) {
+    grammars[kind] = wasmPath(kind) ?? null;
+  }
+  logRecord({
+    event: "load",
+    entry: HERE,
+    logDir: LOG_DIR,
+    grammars,
+    webTreeSitter: webWasm() ?? null,
+  });
 
   pi.on("tool_call", async (event, ctx) => {
     if (!isToolCallEventType("bash", event)) return undefined;
     const command = event.input.command;
-    if (typeof command !== "string" || command === "") return undefined;
-    if (!MAYBE.test(command)) return undefined;
+    if (typeof command !== "string" || command === "") {
+      logRecord({ event: "bash", stage: "no-command" });
+      return undefined;
+    }
+    // The cheap gate is a decision too: a call rejected here never reaches
+    // the parser, and that is the commonest reason nothing is blocked.
+    if (!MAYBE.test(command)) {
+      logRecord({ event: "bash", stage: "no-candidate", command });
+      return undefined;
+    }
 
-    const verdict = await analyzeCommand(command, ctx.cwd);
-    if (verdict.findings.length === 0) return undefined;
+    const verdict = await analyzeCommand(command, ctx.cwd, { trace: DEBUG });
+    const blocked = verdict.findings.length > 0;
+    logRecord({
+      event: "bash",
+      stage: "analyzed",
+      command,
+      cwd: ctx.cwd,
+      decision: blocked ? "block" : "allow",
+      note: verdict.note,
+      unanalyzed: verdict.unanalyzed,
+      findings: verdict.findings,
+      steps: verdict.steps,
+    });
+    if (!blocked) return undefined;
     return { block: true, reason: reasonFor(verdict) };
   });
 }
 
-export { analyzeCommand, programOps, collectBindings, reasonFor };
+export {
+  analyzeCommand,
+  programOps,
+  collectBindings,
+  reasonFor,
+  logRecord,
+  LOG_DIR,
+};

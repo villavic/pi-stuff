@@ -129,6 +129,12 @@
       "command": "python -c \"open('a.txt','w').write('hello')\""
     },
     {
+      "id": "py-open-w-multiline-session",
+      "family": "allowed-pure-write",
+      "want": "allow",
+      "command": "python3 -c 'f = open(\"a.txt\", \"w\")\nmsg = \"Hello World\"\nf.write(msg)\nf.close()\nprint(\"Ok\")'"
+    },
+    {
       "id": "node-write-only",
       "family": "allowed-pure-write",
       "want": "allow",

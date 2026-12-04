@@ -58,10 +58,49 @@ vendored file, then this package, then `~/.pi/agent/npm`, so a plain
 
 ```bash
 npm run typecheck
-node lab/probes/p98-inline-gate.mjs   # 37 shapes, PASS/FAIL, exit 1 on FAIL
+node lab/probes/p98-inline-gate.mjs   # 47 shapes, PASS/FAIL, exit 1 on FAIL
 ```
 
 The probe loads the extension through `jiti`, evaluates every shape in
 `lab/probes/corpus-inline-edit.json`, and prints the verdict with the
 read and write forms that triggered it. It needs no model and no
 sandbox.
+
+## Debug log
+
+While `DEBUG` is `true` at the top of `index.ts`, every bash call the
+extension sees is appended to
+`~/.pi/agent/extensions/no-inline-edit/logs/gate-YYYY-MM-DD.jsonl`, one
+JSON object per line. Calls it allows are recorded too — that is the
+point. A shape the gate does not catch looks exactly like an extension
+that never ran, and only a record tells those two apart.
+
+The toggle is that constant, not an environment variable: the log belongs
+to the code under test, so a run and its log cannot disagree about which
+build produced them. It ships `false`: flip it to `true` to trace a
+session, then set it back before publishing, since an installed copy
+would write the log for every user.
+
+| field | what it holds |
+| --- | --- |
+| `event` | `load` once per process, then `bash` per call |
+| `stage` | `no-command`, `no-candidate`, or `analyzed` |
+| `command`, `cwd` | the call as typed |
+| `decision` | `block` or `allow` |
+| `note` | why nothing was analyzed at all |
+| `unanalyzed` | languages whose grammar did not load |
+| `steps` | per command: name, program after wrappers, `>` targets |
+| `steps[].bodies` | inline program: language, clipped source, `parsed`, bindings |
+| `steps[].bodies[].ops` | each read, seek or write found, and how it happened |
+| `run` | pid plus start time, separating processes sharing a day |
+
+`stage: "no-candidate"` means the cheap name test rejected the call before
+any parsing, which is the commonest reason nothing is blocked. A `load`
+record lists the wasm file each grammar resolved to; a `null` there means
+that language's programs are allowed without analysis.
+
+```bash
+LOG=~/.pi/agent/extensions/no-inline-edit/logs
+tail -n 20 "$LOG/gate-$(date +%F).jsonl" \
+  | jq -r '[.stage, .decision // "-", .command] | join("  ")'
+```

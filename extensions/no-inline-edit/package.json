@@ -1,6 +1,6 @@
 {
   "name": "@villavic/no-inline-edit",
-  "version": "1.0.3",
+  "version": "1.0.4",
   "description": "Blocks bash calls whose inline interpreter program reads a file and writes content back to the same path, plus in-place editor flags, using tree-sitter AST checks.",
   "type": "module",
   "license": "MIT",

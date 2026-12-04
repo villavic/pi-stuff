@@ -19,7 +19,8 @@
     "url": "git+https://github.com/villavic/pi-stuff.git"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "check-grammars": "node scripts/check-grammars.mjs"
   },
   "pi": {
     "extensions": [

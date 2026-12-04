@@ -7,6 +7,7 @@ on:
       - "**/package-lock.json"
       - "**/package.json"
       - "extensions/**"
+      - "scripts/**"
       - "tests/**"
       - "lab/probes/**"
       - "tsconfig.json"
@@ -17,6 +18,7 @@ on:
       - "**/package-lock.json"
       - "**/package.json"
       - "extensions/**"
+      - "scripts/**"
       - "tests/**"
       - "lab/probes/**"
       - "tsconfig.json"
@@ -73,3 +75,16 @@ jobs:
             node "$p"
             echo "::endgroup::"
           done
+
+  # The vendored WASM grammars are not dependencies of anything, so nothing
+  # else notices when upstream fixes a bug or changes a licence. Drift is
+  # reported, not failed: see scripts/grammar-lock.json.
+  grammars:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: "26"
+      - name: Check the vendored grammars against upstream
+        run: node scripts/check-grammars.mjs

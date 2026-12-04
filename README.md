@@ -29,3 +29,30 @@ node tests/test-rewriter.mjs
 pi -e ./extensions/no-inline-edit/index.ts
 node lab/probes/p98-inline-gate.mjs
 ```
+
+## Vendored grammars
+
+`extensions/no-inline-edit/grammars/` holds tree-sitter WASM grammars copied
+from their upstream packages. They are not dependencies of anything, so no
+`npm update` notices when upstream fixes a parser bug or changes a licence.
+`scripts/grammar-lock.json` records, for each grammar, the package and
+version it came from, its sha256 and size, the licence it is redistributed
+under, and the notice text — shipped only where that licence requires one.
+
+Run the check before committing, and with `--strict` before tagging:
+
+```bash
+npm run check-grammars              # report drift, exit 0 unless something is broken
+npm run check-grammars -- --strict  # drift fails too
+npm run check-grammars -- --offline # file integrity only, no network
+```
+
+It compares each vendored file against its recorded hash, then asks the npm
+registry whether the package has moved: a new version warns, a licence change
+fails, and a licence text that no longer matches upstream fails. The
+`grammars` job in `.github/workflows/ci.yml` runs the non-strict check, so
+drift shows up as annotations on the run.
+
+To refresh a grammar, copy upstream's `package/*.wasm` (and its licence text,
+if one is required) over the vendored files, then update the version, hashes
+and sizes in `scripts/grammar-lock.json`.

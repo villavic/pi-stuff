@@ -100,26 +100,26 @@
     },
     {
       "id": "sed-in-place",
-      "family": "in-place-editor",
-      "want": "block",
+      "family": "out-of-scope-permission-system",
+      "want": "allow",
       "command": "sed -i 's/a/b/' f.txt"
     },
     {
       "id": "sed-in-place-attached-backup",
-      "family": "in-place-editor",
-      "want": "block",
+      "family": "out-of-scope-permission-system",
+      "want": "allow",
       "command": "sed -i.bak 's/a/b/' f.txt"
     },
     {
       "id": "gsed-in-place",
-      "family": "in-place-editor",
-      "want": "block",
+      "family": "out-of-scope-permission-system",
+      "want": "allow",
       "command": "gsed -i 's/a/b/' f.txt"
     },
     {
       "id": "perl-in-place",
-      "family": "in-place-editor",
-      "want": "block",
+      "family": "out-of-scope-permission-system",
+      "want": "allow",
       "command": "perl -i -pe 's/a/b/' f.txt"
     },
     {
@@ -223,6 +223,60 @@
       "family": "allowed-out-of-scope",
       "want": "allow",
       "command": "make lab-probe ARGS=\"p98\""
+    },
+    {
+      "id": "python3-dot-minor",
+      "family": "interpreter-name-variant",
+      "want": "block",
+      "command": "python3.11 -c \"open('a.txt','w').write(open('a.txt').read().upper())\""
+    },
+    {
+      "id": "python3-minor-read-only",
+      "family": "interpreter-name-variant",
+      "want": "allow",
+      "command": "python3.14 -c \"print(open('a.txt').read())\""
+    },
+    {
+      "id": "nodejs-alias",
+      "family": "interpreter-name-variant",
+      "want": "block",
+      "command": "nodejs -e \"const fs=require('fs'); fs.writeFileSync('a.txt', fs.readFileSync('a.txt','utf8'))\""
+    },
+    {
+      "id": "fs-promises-read-then-write",
+      "family": "node-read-modify-write",
+      "want": "block",
+      "command": "node -e \"const fs=require('fs'); fs.promises.readFile('a.txt','utf8').then((s)=>fs.promises.writeFile('a.txt', s.toUpperCase()))\""
+    },
+    {
+      "id": "string-path-variable",
+      "family": "python-read-modify-write",
+      "want": "block",
+      "command": "python -c \"p='a.txt'; open(p,'w').write(open(p).read().upper())\""
+    },
+    {
+      "id": "shell-redirect-over-read",
+      "family": "shell-redirect-truncation",
+      "want": "block",
+      "command": "python -c \"print(open('a.txt').read())\" > a.txt"
+    },
+    {
+      "id": "shell-redirect-other-file",
+      "family": "shell-redirect-truncation",
+      "want": "allow",
+      "command": "python -c \"print(open('a.txt').read())\" > b.txt"
+    },
+    {
+      "id": "shell-append-redirect",
+      "family": "shell-redirect-truncation",
+      "want": "allow",
+      "command": "python -c \"print(open('a.txt').read())\" >> a.txt"
+    },
+    {
+      "id": "nodejs-benign",
+      "family": "allowed-benign",
+      "want": "allow",
+      "command": "nodejs -p \"process.version\""
     }
   ]
 }

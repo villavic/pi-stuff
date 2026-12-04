@@ -1,6 +1,6 @@
 /**
  * no-inline-edit — block a bash call whose inline interpreter program
- * reads a file and then writes content back to that same path.
+ * reads a file and writes content back to that same path.
  *
  * The failure this prevents: a one-liner that reads a file, transforms
  * the text in memory, and writes it out. The payload is the file's own
@@ -13,14 +13,16 @@
  * failure, so it is allowed.
  *
  * Scope, measured from the tree-sitter grammars this extension loads:
- * Python, Ruby, JavaScript/Node, Lua and awk/gawk programs passed
- * inline (`python -c`, `ruby -e`, `node -e`/`-p`, `lua -e`, awk's
- * positional program or `-e`/`--source`), including nested inside
- * `bash -c`, `$( ... )`, and behind `env`/`timeout`/`nohup`. In-place
- * editors (`sed -i`, `gsed -i`, `perl -i`) are blocked from their flags
- * alone: they overwrite the operand file with no read the harness can
- * record. `awk -i inplace` has no such flag in the grammar and is not
- * detected. Perl has no WASM grammar, so only `perl -i` is caught.
+ * Python (`python`, `python3`, `python3.11` …), Ruby (`ruby`, `ruby3.2`),
+ * JavaScript/Node (`node`, `nodejs`), Lua (`lua`, `lua5.4`) and awk
+ * (`awk`, `gawk`, `mawk`) programs passed inline (`python -c`, `ruby -e`,
+ * `node -e`/`-p`, `lua -e`, awk's positional program or `-e`/`--source`),
+ * including nested inside `bash -c`, `$( ... )`, and behind
+ * `env`/`timeout`/`nohup`. An inline program that reads a file whose name
+ * the shell then truncates with `>` is the same failure and is blocked.
+ * In-place editors (`sed -i`, `perl -pi -e`) are left to
+ * pi-permission-system, which decides those by flag. Perl has no WASM
+ * grammar, so inline perl is not analyzed.
  *
  * Shell heredocs (`<<`) are not handled here; `@villavic/no-heredoc`
  * rejects `heredoc_redirect` and is installed alongside this.
@@ -34,7 +36,7 @@ import { existsSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { Language, Parser, type Node } from "web-tree-sitter";
+import { Language, Parser, type Node, type Tree } from "web-tree-sitter";
 import {
   getAgentDir,
   isToolCallEventType,
@@ -44,32 +46,31 @@ import {
 
 type Lang = "python" | "ruby" | "node" | "lua" | "awk";
 
-
 /** Cheap gate: only commands naming a candidate program are parsed. */
-const MAYBE = /\b(python|python3|ruby|node|lua|awk|gawk|perl|sed|gsed)\b/;
+const MAYBE =
+  /\b(python\d*(?:\.\d+)?|nodejs|iojs|ruby\d*(?:\.\d+)?|lua\d*(?:\.\d+)?|awk|gawk|mawk)\b/;
 
-/** Interpreter command name -> flags that carry an inline program. */
-const INLINE: Record<
-  string,
-  { lang: Lang; flags: string[]; positional?: boolean }
-> =
-  {
-    python: { lang: "python", flags: ["-c"] },
-    python3: { lang: "python", flags: ["-c"] },
-    ruby: { lang: "ruby", flags: ["-e", "--eval"] },
-    node: { lang: "node", flags: ["-e", "--eval", "-p", "--print"] },
-    lua: { lang: "lua", flags: ["-e"] },
-    awk: { lang: "awk", flags: ["-e", "--source"], positional: true },
-    gawk: { lang: "awk", flags: ["-e", "--source"], positional: true },
-  };
+/** Command name -> language: version suffixes and aliases share a family. */
+function langOf(name: string): Lang | undefined {
+  if (/^python\d*(\.\d+)?$/.test(name)) return "python";
+  if (/^ruby\d*(\.\d+)?$/.test(name)) return "ruby";
+  if (name === "node" || name === "nodejs" || name === "iojs") return "node";
+  if (/^lua\d*(\.\d+)?$/.test(name)) return "lua";
+  if (name === "awk" || name === "gawk" || name === "mawk") return "awk";
+  return undefined;
+}
 
-/** Editors that overwrite their operand files; keyed on flags only. */
-const IN_PLACE: Record<string, (arg: string) => boolean> = {
-  sed: (a) => /^-[a-z]*i[a-z]*(\..*)?$/.test(a),
-  gsed: (a) => /^-[a-z]*i[a-z]*(\..*)?$/.test(a),
-  perl: (a) => a === "-i" || /^-i\S+$/.test(a),
+/** Flags that carry an inline program, per language family. */
+const INLINE: Record<Lang, { flags: string[]; positional?: boolean }> = {
+  python: { flags: ["-c"] },
+  ruby: { flags: ["-e", "--eval"] },
+  node: { flags: ["-e", "--eval", "-p", "--print"] },
+  lua: { flags: ["-e"] },
+  awk: { flags: ["-e", "--source"], positional: true },
 };
 
+// In-place editors (`sed -i`, `perl -pi -e`) are deliberately not handled
+// here; pi-permission-system decides those commands by flag.
 const SHELLS = new Set(["bash", "sh", "zsh"]);
 const SHELL_FLAGS = new Set(["-c", "-lc"]);
 
@@ -173,10 +174,10 @@ function getParser(kind: "bash" | Lang): Promise<Parser | undefined> {
   return promise;
 }
 
-function parseWith(parser: Parser, source: string): Node | undefined {
+/** Parse a program. The caller owns the tree and must `delete()` it. */
+function parseTree(parser: Parser, source: string): Tree | undefined {
   try {
-    const tree = parser.parse(source);
-    return tree ? tree.rootNode : undefined;
+    return parser.parse(source) ?? undefined;
   } catch {
     return undefined;
   }
@@ -224,6 +225,23 @@ function operandText(node: Node): string {
   return node.text;
 }
 
+/** Files the shell truncates before the command runs: `> f` and `>| f`. */
+function truncateTargets(node: Node): string[] {
+  const statement = node.parent;
+  if (!statement || statement.type !== "redirected_statement") return [];
+  const targets: string[] = [];
+  for (const redirect of statement.children) {
+    if (redirect.type !== "file_redirect") continue;
+    const operator = redirect.children.find((c) => !c.isNamed)?.text ?? "";
+    if (operator !== ">" && operator !== ">|") continue;
+    const destination =
+      redirect.childForFieldName("destination") ??
+      redirect.children.find((c) => c.isNamed);
+    if (destination) targets.push(operandText(destination));
+  }
+  return targets;
+}
+
 /** True for arguments that belong to a wrapper, not to the program. */
 function isWrapperArg(text: string): boolean {
   if (text.startsWith("-")) return true;
@@ -256,11 +274,7 @@ interface InlineBody {
 function inlineBodies(
   name: string,
   args: Node[],
-): {
-  bodies: InlineBody[];
-  shell: string | undefined;
-  inPlace: string | undefined;
-} {
+): { bodies: InlineBody[]; shell: string | undefined } {
   const { program, rest } = realProgram(name, args);
 
   if (SHELLS.has(program) && rest.some((a) => SHELL_FLAGS.has(a.text))) {
@@ -269,21 +283,16 @@ function inlineBodies(
     return {
       bodies: [],
       shell: body ? operandText(body) : undefined,
-      inPlace: undefined,
     };
   }
 
-  // In-place rewriting is decided from the flags alone.
-  const inPlaceTest = IN_PLACE[program];
-  const inPlace =
-    inPlaceTest && rest.some((a) => inPlaceTest(a.text)) ? program : undefined;
-
-  const spec = INLINE[program];
+  const lang = langOf(program);
+  const spec = lang ? INLINE[lang] : undefined;
   const bodies: InlineBody[] = [];
-  if (!spec) return { bodies, shell: undefined, inPlace };
+  if (!lang || !spec) return { bodies, shell: undefined };
   // `-f`/`--file` runs a script file: no inline program to analyze.
   if (rest.some((a) => a.text === "-f" || a.text === "--file")) {
-    return { bodies, shell: undefined, inPlace };
+    return { bodies, shell: undefined };
   }
 
   for (let j = 0; j < rest.length; j += 1) {
@@ -291,26 +300,20 @@ function inlineBodies(
     if (!arg) break;
     if (spec.flags.includes(arg.text)) {
       const body = rest[j + 1];
-      if (body) {
-        bodies.push({
-          lang: spec.lang,
-          program,
-          source: operandText(body),
-        });
-      }
+      if (body) bodies.push({ lang, program, source: operandText(body) });
       j += 1;
       continue;
     }
-    // awk/gawk take the program as a positional operand.
+    // awk takes the program as a positional operand.
     if (
       spec.positional &&
       (arg.type === "string" || arg.type === "raw_string")
     ) {
-      bodies.push({ lang: spec.lang, program, source: operandText(arg) });
+      bodies.push({ lang, program, source: operandText(arg) });
       break;
     }
   }
-  return { bodies, shell: undefined, inPlace };
+  return { bodies, shell: undefined };
 }
 
 // ---------------------------------------------------------------------
@@ -352,9 +355,8 @@ function calleeParts(node: Node, lang: Lang): CallInfo | undefined {
   const argsNode =
     node.childForFieldName("arguments") ??
     node.children.find((c) => c.type === "argument_list");
-  const args = argsNode
-    ? argsNode.children.filter((c) => c.type !== "(" && c.type !== ")")
-    : [];
+  // Argument commas and parentheses are anonymous; named children only.
+  const args = argsNode ? argsNode.namedChildren : [];
 
   const fn =
     node.childForFieldName("function") ??
@@ -549,6 +551,10 @@ function holderPath(receiver: string, lang: Lang): string | undefined {
   }
   return undefined;
 }
+/** Root module of a receiver: `fs.promises` and `require("fs").promises`. */
+function moduleRoot(receiver: string): string {
+  return receiver.replace(/\(.*$/, "").split(".")[0] ?? "";
+}
 function openTarget(
   call: CallInfo,
   lang: Lang,
@@ -556,7 +562,7 @@ function openTarget(
 ): { path: string; kinds: OpKind[] } | undefined {
   const holder = HOLDERS[lang].has(call.name);
   if (!holder && !OPENERS[lang].has(call.name)) return undefined;
-  if (call.receiver !== "" && !MODULES[lang].has(call.receiver)) {
+  if (call.receiver !== "" && !MODULES[lang].has(moduleRoot(call.receiver))) {
     return undefined;
   }
   const path = pathOf(call.args[0], vars);
@@ -571,18 +577,30 @@ function openTarget(
 }
 
 /** Bind handle variables: `fh = open(p)`, `with open(p) as g`, `const f`. */
+/**
+ * Bind names to paths: handles (`fh = open(p)`, `with open(p) as g`) and
+ * plain string variables (`p = 'a.txt'`), so a path survives indirection.
+ */
 function collectBindings(root: Node, lang: Lang, vars: Vars): void {
   walk(root, (node) => {
     const call = CALL_TYPES.has(node.type)
       ? calleeParts(node, lang)
       : undefined;
-    if (!call) return;
-    const target = openTarget(call, lang, vars);
-    if (!target) return;
-    const name = bindingNameOf(node, lang);
-    if (name) vars.set(name, target.path);
+    if (call) {
+      const target = openTarget(call, lang, vars);
+      const name = target ? bindingNameOf(node, lang) : undefined;
+      if (name && target) vars.set(name, target.path);
+      return;
+    }
+    const bound = bindingNameOf(node, lang);
+    if (!bound || vars.has(bound)) return;
+    const path = literalOf(node);
+    if (path && PATHISH.test(path)) vars.set(bound, path);
   });
 }
+
+/** A string literal naming a file, not arbitrary text. */
+const PATHISH = /^[^"'\s]*[./][^"'\s]*$/;
 
 /** Name bound to this call expression, if the AST binds it. */
 function bindingNameOf(node: Node, lang: Lang): string | undefined {
@@ -688,7 +706,7 @@ function staticOps(root: Node, lang: Lang, vars: Vars): Op[] {
     if (!call || call.receiver === "") return;
     // Bound handles are handled by handleOps; here only modules and
     // holders carry the path as their first argument.
-    if (!MODULES[lang].has(call.receiver.replace(/\(.*$/, ""))) return;
+    if (!MODULES[lang].has(moduleRoot(call.receiver))) return;
     const path =
       holderPath(call.receiver, lang) ?? pathOf(call.args[0], vars);
     if (path === undefined) return;
@@ -816,13 +834,8 @@ interface Finding {
   writeVia: string;
 }
 
-interface InPlaceFinding {
-  program: string;
-}
-
 interface Verdict {
   findings: Finding[];
-  inPlace: InPlaceFinding[];
   /** Languages whose grammar failed to load, reported once per call. */
   unanalyzed: Lang[];
 }
@@ -832,7 +845,35 @@ function samePath(a: string, b: string, cwd: string): boolean {
   return resolve(cwd, a) === resolve(cwd, b);
 }
 
-/** Rule: a read or seek of a path, then a write of content to it. */
+/** A read inside the program whose file the shell truncates with `>`. */
+function redirectFinding(
+  ops: Op[],
+  lang: Lang,
+  targets: string[],
+  cwd: string,
+): Finding | undefined {
+  for (const target of targets) {
+    const read = ops.find(
+      (o) =>
+        (o.kind === "read" || o.kind === "seek") &&
+        samePath(o.path, target, cwd),
+    );
+    if (!read) continue;
+    return {
+      lang,
+      path: read.path,
+      readVia: read.via,
+      writeVia: `shell redirect > ${JSON.stringify(target)}`,
+    };
+  }
+  return undefined;
+}
+
+/**
+ * Rule: one path is touched both ways — read or seek, and a write of content.
+ * Order is not a defence: `open(p, 'w')` truncates the file before a later
+ * read of it, and a read followed by a write overwrites what was read.
+ */
 function orderFinding(
   ops: Op[],
   lang: Lang,
@@ -840,14 +881,14 @@ function orderFinding(
 ): Finding | undefined {
   let best: (Finding & { at: number }) | undefined;
   for (const write of ops.filter((o) => o.kind === "write")) {
-    const prior = ops.filter(
+    const reads = ops.filter(
       (o) =>
+        o !== write &&
         (o.kind === "read" || o.kind === "seek") &&
-        (o.at < write.at || (o.at > write.at && o.end <= write.end)) &&
         samePath(o.path, write.path, cwd),
     );
-    if (prior.length === 0) continue;
-    const read = prior[prior.length - 1];
+    if (reads.length === 0) continue;
+    const read = reads[0];
     if (!read) continue;
     if (!best || write.at < best.at) {
       best = {
@@ -872,17 +913,16 @@ async function analyzeCommand(
   command: string,
   cwd: string,
 ): Promise<Verdict> {
-  const verdict: Verdict = { findings: [], inPlace: [], unanalyzed: [] };
+  const verdict: Verdict = { findings: [], unanalyzed: [] };
   const bash = await getParser("bash");
   if (!bash) return verdict;
-  let root: Node | undefined;
+  const tree = parseTree(bash, command);
+  if (!tree) return verdict;
   try {
-    const tree = bash.parse(command);
-    root = tree ? tree.rootNode : undefined;
-  } catch {
-    return verdict;
+    await collectCommands(tree.rootNode, cwd, verdict, 0);
+  } finally {
+    tree.delete();
   }
-  if (root) await collectCommands(root, cwd, verdict, 0);
   return verdict;
 }
 
@@ -898,34 +938,44 @@ async function collectCommands(
   });
   for (const node of commands) {
     const { name, args } = commandParts(node);
-    const { bodies, shell, inPlace } = inlineBodies(name, args);
-    if (inPlace && !verdict.inPlace.some((i) => i.program === inPlace)) {
-      verdict.inPlace.push({ program: inPlace });
-    }
+    const { bodies, shell } = inlineBodies(name, args);
+    const targets = truncateTargets(node);
     for (const body of bodies) {
       const grammar = await getParser(body.lang);
-      const program = grammar ? parseWith(grammar, body.source) : undefined;
+      const program = grammar ? parseTree(grammar, body.source) : undefined;
       if (!program) {
         if (!verdict.unanalyzed.includes(body.lang)) {
           verdict.unanalyzed.push(body.lang);
         }
         continue;
       }
-      const vars: Vars = new Map();
-      collectBindings(program, body.lang, vars);
-      const finding = orderFinding(
-        programOps(program, body.lang, vars),
-        body.lang,
-        cwd,
-      );
-      if (finding && !verdict.findings.some((f) => f.path === finding.path)) {
-        verdict.findings.push(finding);
+      try {
+        const vars: Vars = new Map();
+        collectBindings(program.rootNode, body.lang, vars);
+        const ops = programOps(program.rootNode, body.lang, vars);
+        const finding =
+          orderFinding(ops, body.lang, cwd) ??
+          redirectFinding(ops, body.lang, targets, cwd);
+        if (
+          finding &&
+          !verdict.findings.some((f) => f.path === finding.path)
+        ) {
+          verdict.findings.push(finding);
+        }
+      } finally {
+        program.delete();
       }
     }
     if (shell && depth < MAX_SHELL_DEPTH) {
-      const inner = await getParser("bash");
-      const innerRoot = inner ? parseWith(inner, shell) : undefined;
-      if (innerRoot) await collectCommands(innerRoot, cwd, verdict, depth + 1);
+      const bashParser = await getParser("bash");
+      const inner = bashParser ? parseTree(bashParser, shell) : undefined;
+      if (inner) {
+        try {
+          await collectCommands(inner.rootNode, cwd, verdict, depth + 1);
+        } finally {
+          inner.delete();
+        }
+      }
     }
   }
 }
@@ -944,12 +994,9 @@ function reasonFor(verdict: Verdict): string {
   for (const f of verdict.findings) {
     parts.push(
       `the inline ${f.lang} program reads ${JSON.stringify(f.path)} ` +
-        `(${f.readVia}) and then writes content to the same file ` +
+        `(${f.readVia}) and writes content to the same file ` +
         `(${f.writeVia})`,
     );
-  }
-  for (const i of verdict.inPlace) {
-    parts.push(`${i.program} -i rewrites its operand files in place`);
   }
   if (parts.length === 0) return "";
   return `BLOCKED: ${parts.join("; ")}.\n${FIX}`;
@@ -958,16 +1005,14 @@ function reasonFor(verdict: Verdict): string {
 
 export default function noInlineEditExtension(pi: ExtensionAPI) {
 
-  pi.on("tool_call", async (event) => {
+  pi.on("tool_call", async (event, ctx) => {
     if (!isToolCallEventType("bash", event)) return undefined;
     const command = event.input.command;
     if (typeof command !== "string" || command === "") return undefined;
     if (!MAYBE.test(command)) return undefined;
 
-    const verdict = await analyzeCommand(command, process.cwd());
-    if (verdict.findings.length === 0 && verdict.inPlace.length === 0) {
-      return undefined;
-    }
+    const verdict = await analyzeCommand(command, ctx.cwd);
+    if (verdict.findings.length === 0) return undefined;
     return { block: true, reason: reasonFor(verdict) };
   });
 }

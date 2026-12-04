@@ -105,14 +105,11 @@ for (const c of corpus.cases) {
     say("FAIL", c.id, `threw: ${String(err).slice(0, 160)}`);
     continue;
   }
-  const blocked = verdict.findings.length > 0 || verdict.inPlace.length > 0;
+  const blocked = verdict.findings.length > 0;
   const got = blocked ? "block" : "allow";
-  const detail = [
-    ...verdict.findings.map(
-      (f) => `${f.lang}:${f.path} ${f.readVia}->${f.writeVia}`,
-    ),
-    ...verdict.inPlace.map((i) => `${i.program} -i`),
-  ].join(" ");
+  const detail = verdict.findings
+    .map((f) => `${f.lang}:${f.path} ${f.readVia}->${f.writeVia}`)
+    .join(" ");
   if (verdict.unanalyzed.length > 0) {
     blind += 1;
     say("NOTE", c.id, `unanalyzed: ${verdict.unanalyzed.join(",")}`);
@@ -131,7 +128,7 @@ const blockedReasons = [];
 for (const c of corpus.cases) {
   if (c.want !== "block") continue;
   const verdict = await analyzeCommand(c.command, repo);
-  if (verdict.findings.length > 0 || verdict.inPlace.length > 0) {
+  if (verdict.findings.length > 0) {
     blockedReasons.push(reasonFor(verdict));
   }
 }

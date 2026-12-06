@@ -28,7 +28,11 @@ pi -e ./extensions/pi-prompt-rewriter/index.ts
 node tests/test-rewriter.mjs
 pi -e ./extensions/no-inline-edit/index.ts
 node lab/probes/p98-inline-gate.mjs
+node lab/probes/p99-prompt-capture.mjs
 ```
+
+`lab/probes/*.mjs` and `tests/test-*.mjs` are what CI runs; a probe exits
+non-zero when a check fails.
 
 ## Vendored grammars
 

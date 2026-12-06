@@ -1,0 +1,40 @@
+{
+  "name": "@villavic/prompt-capture",
+  "version": "1.0.0",
+  "description": "On-demand capture of the provider request Pi sends to the model, with a prompt-structure dump and a size report.",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi",
+    "pi-coding-agent",
+    "extension",
+    "prompt",
+    "inspection"
+  ],
+  "engines": {
+    "node": ">=26.0.0"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/villavic/pi-stuff.git",
+    "directory": "extensions/prompt-capture"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*"
+  },
+  "devDependencies": {
+    "@earendil-works/pi-coding-agent": "^1.5.2",
+    "@types/node": "^22.19.19",
+    "typescript": "^5.9.3",
+    "yaml": "^2.9.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  }
+}

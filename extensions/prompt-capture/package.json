@@ -1,6 +1,6 @@
 {
   "name": "@villavic/prompt-capture",
-  "version": "1.0.0",
+  "version": "1.0.5",
   "description": "On-demand capture of the provider request Pi sends to the model, with a prompt-structure dump and a size report.",
   "type": "module",
   "license": "MIT",
